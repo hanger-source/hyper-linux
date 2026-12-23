@@ -71,6 +71,7 @@ int main(int argc, char **argv) {
      * hang detector on the main vCPU; 0 disables it. */
     int timeout_sec = 0;
     int fork_child_fd = -1; /* IPC fd for --fork-child mode */
+    const char *host_app = NULL, *host_role = NULL;
     const char *sysroot = NULL; /* Sysroot for dynamic linker resolution */
     int gdb_port = 0;         /* GDB RSP port (0 = disabled) */
     int gdb_stop_on_entry = 0; /* Wait for GDB attach before executing */
@@ -120,7 +121,7 @@ int main(int argc, char **argv) {
             execlp("man", "man", "1", "hl", (char *)NULL);
             /* man not available at all */
             fprintf(stderr, "usage: hl [--verbose] [--timeout N] "
-                    "[--sysroot PATH] [--fs-mode legacy|rooted] "
+                    "[--host-name APP ROLE] [--sysroot PATH] [--fs-mode legacy|rooted] "
                     "[--bind HOST:GUEST] [--isolated] [--audio-backend NAME] "
                     "[--gdb PORT] [--gdb-stop-on-entry] <elf-path> [args...]\n");
             return 1;
@@ -161,6 +162,16 @@ int main(int argc, char **argv) {
             }
             hl_watchdog_timeout_sec = timeout_sec; /* for fork-child argv */
             arg_start += 2;
+        } else if (strcmp(argv[arg_start], "--host-name") == 0 &&
+                   arg_start + 2 < argc) {
+            host_app = argv[arg_start + 1];
+            host_role = argv[arg_start + 2];
+            if (!*host_app || !*host_role || strchr(host_app, '/') || strchr(host_role, '/') ||
+                strlen(host_app) > NAME_MAX || strlen(host_role) > NAME_MAX) {
+                fprintf(stderr, "hl: --host-name expects an app and a role without paths\n");
+                return 1;
+            }
+            arg_start += 3;
         } else if (strcmp(argv[arg_start], "--fork-child") == 0 &&
                    arg_start + 1 < argc) {
             fork_child_fd = atoi(argv[arg_start + 1]);
@@ -276,7 +287,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "usage: hl [--verbose] [--timeout N] "
                     "[--sysroot PATH] [--fs-mode legacy|rooted] [--bind HOST:GUEST] "
                     "[--isolated] [--trace=fs,fd,dev,audio,proc,fork,sys] "
-                    "[--audio-backend NAME] "
+                    "[--host-name APP ROLE] [--audio-backend NAME] "
                     "[--gdb PORT] [--gdb-stop-on-entry] <elf-path> [args...]\n");
             return 1;
         }
@@ -289,8 +300,11 @@ int main(int argc, char **argv) {
 
     /* Fork-child mode: receive VM state over IPC and run.
      * Do not apply host profile defaults — child imports VFS from parent. */
-    if (fork_child_fd >= 0)
+    if (fork_child_fd >= 0) {
+        if (host_app)
+            proc_init_host_name(host_app, host_role, argc, argv);
         return fork_child_main(fork_child_fd, verbose, timeout_sec);
+    }
 
     /* ---- Default profile (interactive / product path) ---- */
     if (!fs_mode_set)
@@ -395,7 +409,7 @@ int main(int argc, char **argv) {
     if (arg_start >= argc) {
         fprintf(stderr, "usage: hl [--verbose] [--timeout N] "
                 "[--sysroot PATH] [--fs-mode legacy|rooted] [--bind HOST:GUEST] "
-                "[--isolated] [--audio-backend NAME] <elf-path> [args...]\n");
+                "[--isolated] [--host-name APP ROLE] [--audio-backend NAME] <elf-path> [args...]\n");
         return 1;
     }
 
@@ -486,7 +500,9 @@ int main(int argc, char **argv) {
      *   which Activity Monitor reads via proc_pidinfo(PROC_PIDTBSDINFO).
      * - setprogname: updates libc getprogname() and crash reports.
      * - pthread_setname_np: sets main thread name (Instruments, lldb). */
-    {
+    if (host_app) {
+        proc_init_host_name(host_app, host_role, argc, argv);
+    } else {
         const char *slash = strrchr(elf_path, '/');
         const char *bin = slash ? slash + 1 : elf_path;
         const char *arch = need_rosetta ? "x86_64" : "aarch64";

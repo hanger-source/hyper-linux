@@ -707,6 +707,8 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
         proc_set_cmdline(argc, argv_const);
     }
 
+    proc_host_exec(guest_path);
+
     /* Step 10: Set vCPU state for new process */
     uint64_t entry_ipa = guest_ipa(g, entry_point);
     uint64_t sp_ipa    = guest_ipa(g, sp);

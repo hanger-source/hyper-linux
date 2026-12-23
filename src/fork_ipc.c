@@ -1823,10 +1823,15 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     char fd_str[32];
     snprintf(fd_str, sizeof(fd_str), "%d", sock_fds[1]);
 
-    /* Build child argv: [hl_path, [--verbose,] --fork-child, fd, NULL] */
+    /* Carry the current role, including any successful guest execve. */
     char *child_argv[12];
     int ci = 0;
     child_argv[ci++] = self_path;
+    if (proc_host_app()) {
+        child_argv[ci++] = "--host-name";
+        child_argv[ci++] = (char *)proc_host_app();
+        child_argv[ci++] = (char *)proc_host_role();
+    }
     if (verbose) child_argv[ci++] = "--verbose";
     /* The backend is process-local state, not part of the IPC header, and
      * fork_child_main() returns before hl.c applies profile defaults — so a

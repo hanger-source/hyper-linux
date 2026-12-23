@@ -1,3 +1,4 @@
+.\" Modified by hanger-source on 2026-12-23 for Linux App on HL.
 .\" Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
 .\" SPDX-License-Identifier: Apache-2.0
 .Dd March 15, 2026
@@ -11,6 +12,7 @@
 .Op Fl hvV
 .Op Fl t Ar seconds
 .Op Fl -timeout Ar seconds
+.Op Fl -host-name Ar app role
 .Op Fl -sysroot Ar path
 .Op Fl -fs-mode Ar legacy|rooted
 .Op Fl -bind Ar host:guest
@@ -155,6 +157,12 @@ Also set via
 .Ev HL_TRACE .
 Unknown categories are an error.
 Off by default.
+.It Fl -host-name Ar app role
+Set the macOS process title to the application name, a hyphen and a role.
+Forked children inherit the title.
+A successful guest exec replaces the role with the guest executable basename.
+This does not change the guest command line or the short name macOS derives
+from the host executable at launch.
 .It Fl -audio-backend Ar name
 Select PCM backend:
 .Ar null ,

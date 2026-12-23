@@ -44,6 +44,12 @@ unsigned int proc_get_shim_size(void);
  * Called from hl.c at startup and after execve. */
 void proc_set_elf_path(const char *path);
 
+/* Optional macOS name. Guest argv, /proc and executable paths are independent. */
+void proc_init_host_name(const char *app, const char *role, int argc, char **argv);
+void proc_host_exec(const char *guest_path);
+const char *proc_host_app(void);
+const char *proc_host_role(void);
+
 /* Get the stored ELF binary path. Returns NULL if not set. */
 const char *proc_get_elf_path(void);
 
