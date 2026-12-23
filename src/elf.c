@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* elf.c — ELF64 parser and loader for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -70,6 +71,14 @@ int elf_load(const char *path, elf_info_t *info) {
         return -1;
     }
 
+    struct stat st;
+    if (fstat(fileno(f), &st) < 0) {
+        perror(path);
+        fclose(f);
+        return -1;
+    }
+    info->device = (uint64_t)st.st_dev;
+    info->inode = (uint64_t)st.st_ino;
     info->entry = ehdr.e_entry;
     info->e_type = ehdr.e_type;
     info->e_machine = ehdr.e_machine;

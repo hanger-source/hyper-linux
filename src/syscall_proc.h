@@ -45,8 +45,21 @@ unsigned int proc_get_shim_size(void);
 void proc_set_elf_path(const char *path);
 
 /* Optional macOS name. Guest argv, /proc and executable paths are independent. */
+typedef struct {
+    uint64_t device, inode;
+} proc_host_image_t;
+
+#define PROC_MAX_HOST_IMAGES 64
+typedef struct {
+    uint32_t count;
+    proc_host_image_t files[PROC_MAX_HOST_IMAGES];
+} proc_host_images_t;
+
+int proc_add_host_image(const char *path);
+const proc_host_images_t *proc_host_images(void);
+int proc_import_host_images(const proc_host_images_t *images);
 void proc_init_host_name(const char *app, const char *role, int argc, char **argv);
-void proc_host_exec(const char *guest_path);
+void proc_host_exec(const char *path, const elf_info_t *image);
 const char *proc_host_app(void);
 const char *proc_host_role(void);
 

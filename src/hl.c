@@ -121,7 +121,7 @@ int main(int argc, char **argv) {
             execlp("man", "man", "1", "hl", (char *)NULL);
             /* man not available at all */
             fprintf(stderr, "usage: hl [--verbose] [--timeout N] "
-                    "[--host-name APP ROLE] [--sysroot PATH] [--fs-mode legacy|rooted] "
+                    "[--host-name APP ROLE] [--host-image PATH] [--sysroot PATH] [--fs-mode legacy|rooted] "
                     "[--bind HOST:GUEST] [--isolated] [--audio-backend NAME] "
                     "[--gdb PORT] [--gdb-stop-on-entry] <elf-path> [args...]\n");
             return 1;
@@ -172,6 +172,14 @@ int main(int argc, char **argv) {
                 return 1;
             }
             arg_start += 3;
+        } else if (strcmp(argv[arg_start], "--host-image") == 0 &&
+                   arg_start + 1 < argc) {
+            if (proc_add_host_image(argv[arg_start + 1]) < 0) {
+                fprintf(stderr, "hl: --host-image expects up to %d distinct regular files\n",
+                        PROC_MAX_HOST_IMAGES);
+                return 1;
+            }
+            arg_start += 2;
         } else if (strcmp(argv[arg_start], "--fork-child") == 0 &&
                    arg_start + 1 < argc) {
             fork_child_fd = atoi(argv[arg_start + 1]);
@@ -287,10 +295,15 @@ int main(int argc, char **argv) {
             fprintf(stderr, "usage: hl [--verbose] [--timeout N] "
                     "[--sysroot PATH] [--fs-mode legacy|rooted] [--bind HOST:GUEST] "
                     "[--isolated] [--trace=fs,fd,dev,audio,proc,fork,sys] "
-                    "[--host-name APP ROLE] [--audio-backend NAME] "
+                    "[--host-name APP ROLE] [--host-image PATH] [--audio-backend NAME] "
                     "[--gdb PORT] [--gdb-stop-on-entry] <elf-path> [args...]\n");
             return 1;
         }
+    }
+
+    if (proc_host_images()->count && (!host_app || strcmp(host_role, "main") != 0 || fork_child_fd >= 0)) {
+        fprintf(stderr, "hl: --host-image requires --host-name APP main on the initial process\n");
+        return 1;
     }
 
     /* Syscall volume profiling: HL_SYSCALL_STATS=1 or HL_TRACE=sys / --trace=sys */
@@ -409,7 +422,7 @@ int main(int argc, char **argv) {
     if (arg_start >= argc) {
         fprintf(stderr, "usage: hl [--verbose] [--timeout N] "
                 "[--sysroot PATH] [--fs-mode legacy|rooted] [--bind HOST:GUEST] "
-                "[--isolated] [--host-name APP ROLE] [--audio-backend NAME] <elf-path> [args...]\n");
+                "[--isolated] [--host-name APP ROLE] [--host-image PATH] [--audio-backend NAME] <elf-path> [args...]\n");
         return 1;
     }
 
@@ -454,6 +467,12 @@ int main(int argc, char **argv) {
     elf_info_t elf_info;
     if (elf_load(elf_path, &elf_info) < 0) {
         fprintf(stderr, "hl: failed to load ELF: %s\n", elf_path);
+        return 1;
+    }
+    const proc_host_images_t *images = proc_host_images();
+    if (images->count && (images->files[0].device != elf_info.device ||
+                          images->files[0].inode != elf_info.inode)) {
+        fprintf(stderr, "hl: first --host-image must be the entry executable\n");
         return 1;
     }
 

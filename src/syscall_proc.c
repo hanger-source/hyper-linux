@@ -421,6 +421,32 @@ static char host_app[NAME_MAX + 1], host_role[NAME_MAX + 1];
 static char host_title[2 * MAXCOMLEN];
 static char *host_args;
 static size_t host_args_len;
+static proc_host_images_t host_images;
+
+/* A launch-time list in profile order. The same ELF can be reached via a
+ * bind, a symlink or /proc/self/exe. An unrelated executable can have the
+ * same basename, so filenames alone cannot establish package membership. */
+int proc_add_host_image(const char *path) {
+    struct stat st;
+    if (host_images.count >= PROC_MAX_HOST_IMAGES || stat(path, &st) < 0 ||
+        !S_ISREG(st.st_mode))
+        return -1;
+    proc_host_image_t file = {(uint64_t)st.st_dev, (uint64_t)st.st_ino};
+    for (uint32_t i = 0; i < host_images.count; ++i)
+        if (host_images.files[i].device == file.device && host_images.files[i].inode == file.inode)
+            return -1;
+    host_images.files[host_images.count++] = file;
+    return 0;
+}
+
+const proc_host_images_t *proc_host_images(void) { return &host_images; }
+
+int proc_import_host_images(const proc_host_images_t *images) {
+    if (images->count > PROC_MAX_HOST_IMAGES)
+        return -1;
+    host_images = *images;
+    return 0;
+}
 
 static size_t name_bytes(const char *s, size_t limit) {
     size_t n = strnlen(s, limit);
@@ -458,11 +484,22 @@ void proc_init_host_name(const char *app, const char *role, int argc, char **arg
     update_host_name();
 }
 
-void proc_host_exec(const char *guest_path) {
+void proc_host_exec(const char *path, const elf_info_t *image) {
     if (!host_app[0])
         return;
-    const char *slash = strrchr(guest_path, '/');
-    const char *role = slash ? slash + 1 : guest_path;
+    for (uint32_t i = 0; i < host_images.count; ++i) {
+        const proc_host_image_t *file = &host_images.files[i];
+        if (file->device != image->device || file->inode != image->inode)
+            continue;
+        if (i == 0)
+            strlcpy(host_role, "main", sizeof(host_role));
+        else
+            snprintf(host_role, sizeof(host_role), "helper%u", i);
+        update_host_name();
+        return;
+    }
+    const char *slash = strrchr(path, '/');
+    const char *role = slash ? slash + 1 : path;
     if (!*role || strpbrk(role, "\r\n\t"))
         return;
     strlcpy(host_role, role, sizeof(host_role));

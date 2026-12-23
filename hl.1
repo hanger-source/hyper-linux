@@ -13,6 +13,7 @@
 .Op Fl t Ar seconds
 .Op Fl -timeout Ar seconds
 .Op Fl -host-name Ar app role
+.Op Fl -host-image Ar path
 .Op Fl -sysroot Ar path
 .Op Fl -fs-mode Ar legacy|rooted
 .Op Fl -bind Ar host:guest
@@ -163,6 +164,14 @@ Forked children inherit the title.
 A successful guest exec replaces the role with the guest executable basename.
 This does not change the guest command line or the short name macOS derives
 from the host executable at launch.
+.It Fl -host-image Ar path
+With
+.Fl -host-name Ar app Li main ,
+register up to 64 distinct executable files from an application package.
+The first path must identify the main executable.
+Subsequent paths map to helper1, helper2 and so on in the specified order.
+An exec matches the opened file by device and inode, including after fork.
+Other programs retain the basename of their resolved executable.
 .It Fl -audio-backend Ar name
 Select PCM backend:
 .Ar null ,

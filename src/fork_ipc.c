@@ -54,7 +54,7 @@
 /* Magic values for IPC frame delimiters */
 #define IPC_MAGIC_HEADER  0x484C464BU  /* "HLFK" */
 #define IPC_MAGIC_SENTINEL 0x484C4F4BU /* "HLOK" */
-#define IPC_VERSION       17           /* v17: bounded SCM_RIGHTS batches */
+#define IPC_VERSION       18           /* v18: optional host process roles */
 #define IPC_FD_HAS_OBJECT 1            /* ipc_fd_entry_t.pad: synthetic open-file follows */
 #define IPC_FD_RECREATE_EPOLL 2        /* ipc_fd_entry_t.pad: epoll state follows */
 #define IPC_FD_MMAP_BACKING 4         /* regular fd has an internal HVF handle */
@@ -116,7 +116,7 @@ typedef struct {
     uint64_t ttbr0;
     /* Rosetta state (v3+) */
     uint32_t is_rosetta;     /* Non-zero when running x86_64 via rosetta */
-    uint32_t pad;
+    uint32_t host_image_count;
     uint64_t ttbr1;          /* TTBR1 value for kernel VA page tables */
     uint64_t kbuf_gpa;       /* GPA of kernel VA buffer in primary region */
     uint64_t mmap_rx_next;   /* RX mmap high-water mark */
@@ -375,6 +375,16 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
         fprintf(stderr, "hl: fork-child: IPC version mismatch "
                 "(got %u, expected %u)\n", hdr.version, IPC_VERSION);
         return 1;
+    }
+
+    if (hdr.host_image_count) {
+        proc_host_images_t images = {.count = hdr.host_image_count};
+        if (images.count > PROC_MAX_HOST_IMAGES ||
+            ipc_read_all(ipc_fd, images.files, images.count * sizeof(images.files[0])) < 0 ||
+            proc_import_host_images(&images) < 0) {
+            fprintf(stderr, "hl: fork-child: invalid host image table\n");
+            return 1;
+        }
     }
 
     if (verbose)
@@ -1908,9 +1918,11 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
      * and that backing can also support nested fork/vfork. */
 
     /* Header */
+    const proc_host_images_t *images = proc_host_images();
     ipc_header_t hdr = {
         .magic = IPC_MAGIC_HEADER,
         .version = IPC_VERSION,
+        .host_image_count = images->count,
         .ipa_bits = vm->ipa_bits,
         .has_shm = is_vfork ? 2 : (uint32_t)use_shm,
         .child_pid = child_guest_pid,
@@ -1934,7 +1946,9 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         .rosetta_va_base    = vm->rosetta_va_base,
         .rosetta_size       = vm->rosetta_size,
     };
-    if (ipc_write_all(ipc_sock, &hdr, sizeof(hdr)) < 0) {
+    if (ipc_write_all(ipc_sock, &hdr, sizeof(hdr)) < 0 ||
+        (images->count && ipc_write_all(ipc_sock, images->files,
+                                        images->count * sizeof(images->files[0])) < 0)) {
         fprintf(stderr, "hl: clone: failed to send header\n");
         close(ipc_sock);
         return -LINUX_ENOMEM;
