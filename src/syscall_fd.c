@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* syscall_fd.c — Special FD types (eventfd, signalfd, timerfd) for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -414,6 +415,10 @@ static int eventfd_slot_alloc(void) {
 }
 
 int64_t sys_eventfd2(unsigned int initval, int flags) {
+    if (flags & ~(LINUX_EFD_CLOEXEC | LINUX_EFD_NONBLOCK |
+                  LINUX_EFD_SEMAPHORE))
+        return -LINUX_EINVAL;
+
     /* Create self-pipe for poll/epoll readiness signaling */
     int pipefd[2];
     if (pipe(pipefd) < 0) return linux_errno();

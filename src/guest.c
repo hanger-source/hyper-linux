@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* guest.c — Guest memory management for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -32,14 +33,17 @@
  *                           mixed permissions within a 2MB block (W^X)
  */
 #include "guest.h"
+#include "syscall_shm.h"
 #include "syscall_internal.h"  /* hl_verbose */
 #include "thread.h"            /* synchronized vCPU ownership */
+#include "file_mmap.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 /* ---------- Page table descriptor bits ---------- */
@@ -248,8 +252,7 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta) {
      * anonymous mapping with file-backed memory at the same host address.
      * At fork time, the parent stays on MAP_SHARED (HVF caches VA→PA, so
      * remapping would cause stale reads) and sends the file fd to the child.
-     * The child maps it MAP_PRIVATE, giving it an instant copy-on-write
-     * clone of all guest memory.
+     * Ordinary fork clones the file before handing it to the child.
      *
      * macOS rejects MAP_PRIVATE on shm_open objects (EINVAL), but regular
      * file fds support MAP_SHARED, MAP_PRIVATE, and MAP_PRIVATE|MAP_FIXED
@@ -343,9 +346,9 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta) {
 }
 
 int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
-                         uint32_t ipa_bits) {
+                         uint32_t ipa_bits, int shared) {
     memset(g, 0, sizeof(*g));
-    g->shm_fd = -1;  /* Child doesn't own the shm */
+    g->shm_fd = -1;
     g->ipa_base = GUEST_IPA_BASE;
     g->brk_base = BRK_BASE_DEFAULT;
     g->brk_current = BRK_BASE_DEFAULT;
@@ -359,11 +362,10 @@ int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
     g->interp_base = size - 0x100000000ULL;
     g->mmap_limit  = size - 0x200000000ULL;
 
-    /* Map the shm fd MAP_PRIVATE: copy-on-write semantics. Reads see
-     * the parent's frozen snapshot; writes are private to this process.
-     * macOS COW is page-granular — only modified pages are duplicated. */
+    /* Fork receives its own cloned file; vfork receives the parent's file.
+     * Retain either fd so this process can itself fork or posix_spawn. */
     g->host_base = mmap(NULL, size, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE, shm_fd, 0);
+                        MAP_SHARED, shm_fd, 0);
     if (g->host_base == MAP_FAILED) {
         perror("guest: mmap shm");
         g->host_base = NULL;
@@ -371,14 +373,12 @@ int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
         return -1;
     }
 
-    /* Close the shm fd — the mapping keeps the pages alive */
-    close(shm_fd);
-
     /* Create HVF VM with the same IPA width as the parent (checked). */
     hv_return_t ret = guest_create_vm_ipa(ipa_bits);
     if (ret != HV_SUCCESS) {
         munmap(g->host_base, size);
         g->host_base = NULL;
+        close(shm_fd);
         return -1;
     }
 
@@ -389,12 +389,16 @@ int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
         hv_vm_destroy();
         munmap(g->host_base, size);
         g->host_base = NULL;
+        close(shm_fd);
         return -1;
     }
+    fcntl(shm_fd, F_SETFD, FD_CLOEXEC);
+    g->shm_fd = shm_fd;
 
     if (hl_verbose)
-        fprintf(stderr, "guest: COW fork: mapped %lluGB from shm "
+        fprintf(stderr, "guest: %s fork: mapped %lluGB from shm "
                 "(ipa=%u bits)\n",
+                shared ? "shared" : "snapshot",
                 (unsigned long long)(size / (1024ULL * 1024 * 1024)),
                 ipa_bits);
 
@@ -605,13 +609,17 @@ void guest_destroy(guest_t *g) {
     }
     if (g->vcpu_valid) {
         thread_entry_t *main_thread = current_thread;
-        if (!thread_retire_vcpu(main_thread))
+        if (main_thread)
+            thread_retire_vcpu(main_thread);
+        else
             hv_vcpu_destroy(g->vcpu);
         g->vcpu_valid = 0;
         g->vcpu = 0;
         if (main_thread)
             thread_deactivate(main_thread);
     }
+    hl_shm_detach_all(g);
+    hl_file_mmap_clear(g);
     /* Unmap overflow segments before VM teardown (hv_vm_unmap requires
      * the VM to still exist). Host munmap is safe regardless. */
     for (int i = 0; i < g->noverflow; i++) {
@@ -695,6 +703,12 @@ guest_set_extra_resolve(guest_extra_resolve_fn fn)
 }
 
 static void *gva_resolve(const guest_t *g, uint64_t gva, uint64_t *avail) {
+    uint64_t file_avail = UINT64_MAX;
+    void *shared = hl_file_mmap_resolve(g, gva, &file_avail);
+    if (shared) {
+        if (avail) *avail = file_avail;
+        return shared;
+    }
     /* SysV SHM / other external host mappings (before identity fast path). */
     if (g_extra_resolve) {
         void *ep = g_extra_resolve(gva, avail);
@@ -704,12 +718,14 @@ static void *gva_resolve(const guest_t *g, uint64_t gva, uint64_t *avail) {
     /* Fast path: primary region (identity-mapped at ipa_base) */
     if (gva >= g->ipa_base && gva < g->ipa_base + g->guest_size) {
         uint64_t off = gva - g->ipa_base;
-        if (avail) *avail = g->guest_size - off;
+        if (avail) *avail = file_avail < g->guest_size - off ?
+                            file_avail : g->guest_size - off;
         return (uint8_t *)g->host_base + off;
     }
     /* Legacy: allow raw offsets for internal use */
     if (gva < g->guest_size) {
-        if (avail) *avail = g->guest_size - gva;
+        if (avail) *avail = file_avail < g->guest_size - gva ?
+                            file_avail : g->guest_size - gva;
         return (uint8_t *)g->host_base + gva;
     }
     /* Kernel VA space (TTBR1): top 256MB mapped to kbuf_base.
@@ -827,6 +843,8 @@ int guest_read_str(const guest_t *g, uint64_t gva, char *dst, size_t max) {
 /* ---------- guest_reset ---------- */
 
 void guest_reset(guest_t *g) {
+    hl_shm_detach_all(g);
+    hl_file_mmap_clear(g);
     /* Zero only actually-used memory regions. With a potentially 1TB
      * address space, memset of the entire range would fault in all
      * demand-paged memory for no benefit. PROT_NONE regions (e.g., GHC's
@@ -1739,6 +1757,39 @@ int guest_split_block(guest_t *g, uint64_t block_gpa) {
     uint64_t block_start = ALIGN_2MB_DOWN(block_gpa);
     uint64_t *l2_entry = find_l2_entry(g, block_start);
     return split_l2_block(g, l2_entry);
+}
+
+int guest_remap_pages(guest_t *g, uint64_t start, uint64_t end,
+                      uint64_t ipa, int perms) {
+    if ((start | end | ipa) & (PAGE_SIZE - 1)) return -1;
+    /* Allocate all tables before replacing any output address. */
+    for (uint64_t block = ALIGN_2MB_DOWN(start); block < end;
+         block += BLOCK_2MB) {
+        uint64_t *entry = find_l2_entry(g, block);
+        if (!entry) {
+            if (guest_extend_page_tables(g, block, block + BLOCK_2MB,
+                                          MEM_PERM_RW) < 0) return -1;
+            entry = find_l2_entry(g, block);
+            if (!entry) return -1;
+            *entry = 0;
+        }
+        if (!(*entry & PT_VALID)) {
+            uint64_t table = pt_alloc_page(g);
+            if (!table) return -1;
+            *entry = (g->ipa_base + table) | PT_VALID | PT_TABLE;
+        } else if (split_l2_block(g, entry) < 0) {
+            return -1;
+        }
+    }
+    for (uint64_t va = start; va < end; va += PAGE_SIZE) {
+        uint64_t *entry = find_l2_entry(g, va);
+        uint64_t *table = pt_at(g, (*entry & 0xFFFFFFFFF000ULL) - g->ipa_base);
+        unsigned idx = (unsigned)(((g->ipa_base + va) % BLOCK_2MB) / PAGE_SIZE);
+        uint64_t pa = ipa + va - start;
+        table[idx] = perms ? make_page_desc(pa, perms) : pa;
+    }
+    g->need_tlbi = 1;
+    return 0;
 }
 
 int guest_invalidate_ptes(guest_t *g, uint64_t start, uint64_t end) {

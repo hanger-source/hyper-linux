@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* syscall_signal.h — Signal delivery for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -99,10 +100,11 @@ typedef struct {
     int32_t si_errno;
     int32_t si_code;
     int32_t _pad0;
-    /* Union payload — we only populate kill fields */
+    /* kill and SIGCHLD payloads share the pid and uid fields. */
     int32_t si_pid;
     int32_t si_uid;
-    uint8_t _pad[128 - 24];  /* Pad to 128 bytes total */
+    int32_t si_status;
+    uint8_t _pad[128 - 28];  /* Pad to 128 bytes total */
 } linux_siginfo_t;
 
 /* si_code values */
@@ -206,6 +208,10 @@ void signal_reset_for_exec(void);
  * Any thread that does not block the signal may run the handler. */
 void signal_queue(int signum);
 
+/* SIG_DFL retains child status, explicit SIG_IGN and SA_NOCLDWAIT do not. */
+int signal_child_autoreap(void);
+void signal_queue_child(const linux_siginfo_t *info);
+
 /* Queue a thread-directed signal (tkill(2) / tgkill(2)).
  *
  * target_tid names the guest thread that MUST run the handler; the signal
@@ -240,6 +246,9 @@ int signal_pending(void);
  *         -1 if process should terminate (default TERM/CORE disposition).
  * On terminate, *exit_code is set to 128 + signum. */
 int signal_deliver(hv_vcpu_t vcpu, guest_t *g, int *exit_code);
+
+/* HV_EXIT_REASON_CANCELED: deliver from live EL0 state or defer in EL1. */
+int signal_deliver_preempted(hv_vcpu_t vcpu, guest_t *g, int *exit_code);
 
 /* Handle rt_sigreturn (SYS 139): restore registers from rt_sigframe on
  * the guest stack. Returns SYSCALL_EXEC_HAPPENED to skip X0 writeback. */

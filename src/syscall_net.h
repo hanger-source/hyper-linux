@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* syscall_net.h — Socket/networking syscalls for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -14,6 +15,11 @@
 #include <stdint.h>
 #include "guest.h"
 
+/* Metadata only: no payload, and no loopback X11 traffic. Preserves errno. */
+void hl_trace_socket_io(int host_fd, const char *operation, int64_t result);
+int64_t hl_net_ifconf(guest_t *g, int host_fd, uint64_t arg);
+int64_t hl_net_ifreq(guest_t *g, int host_fd, uint64_t request, uint64_t arg);
+
 /* ---------- Linux address families ---------- */
 #define LINUX_AF_UNSPEC   0
 /* Linux MSG_CTRUNC (macOS uses 0x20 for the same meaning). */
@@ -27,6 +33,7 @@
 #define LINUX_SOCK_STREAM    1
 #define LINUX_SOCK_DGRAM     2
 #define LINUX_SOCK_RAW       3
+#define LINUX_SOCK_SEQPACKET 5
 #define LINUX_SOCK_NONBLOCK  0x800
 #define LINUX_SOCK_CLOEXEC   0x80000
 
@@ -45,6 +52,8 @@
 #define LINUX_SO_KEEPALIVE   9
 #define LINUX_SO_OOBINLINE  10
 #define LINUX_SO_LINGER     13
+#define LINUX_SO_PASSCRED   16
+#define LINUX_SO_PEERCRED   17
 #define LINUX_SO_RCVTIMEO   20
 #define LINUX_SO_SNDTIMEO   21
 #define LINUX_SO_ACCEPTCONN 30
@@ -107,6 +116,11 @@ int64_t sys_setsockopt(guest_t *g, int fd, int level, int optname,
                        uint64_t optval_gva, uint32_t optlen);
 int64_t sys_getsockopt(guest_t *g, int fd, int level, int optname,
                        uint64_t optval_gva, uint64_t optlen_gva);
+
+/* Import consumes state_fd on success and failure; -1 creates new state.
+ * Export returns an owned duplicate for SCM_RIGHTS/fork IPC. */
+int hl_seqpacket_attach_state(int guest_fd, int state_fd);
+int hl_seqpacket_export_state(int guest_fd);
 int64_t sys_shutdown(int fd, int how);
 int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int flags);
 int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags);

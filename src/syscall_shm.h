@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /*
  * syscall_shm.h — SysV shared memory (shmget/shmat/shmdt/shmctl) for MIT-SHM
  *
@@ -17,6 +18,7 @@ int64_t sys_shmget(guest_t *g, int64_t key, uint64_t size, int shmflg);
 int64_t sys_shmat(guest_t *g, int shmid, uint64_t shmaddr, int shmflg);
 int64_t sys_shmdt(guest_t *g, uint64_t shmaddr);
 int64_t sys_shmctl(guest_t *g, int shmid, int cmd, uint64_t buf_gva);
+void hl_shm_detach_all(guest_t *g);
 
 /* Fork support. Attached SysV segments must stay SHARED across fork (POSIX),
  * but the Stage-2 override that backs them lives in the parent's VM only and
@@ -29,6 +31,7 @@ typedef struct {
     int32_t  nattach;
     int32_t  rmid_pending;
     int32_t  nattach_va;
+    int32_t  borrowed;
     uint64_t size;
     uint64_t map_size;
     uint64_t ipa_span;

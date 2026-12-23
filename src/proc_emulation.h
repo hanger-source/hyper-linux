@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* proc_emulation.h — /proc and /dev path emulation for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -28,5 +29,10 @@ int proc_intercept_readlink(const char *path, char *buf, size_t bufsiz);
  * Returns 0 if stat was synthesized (mac_st filled), or -2 if not
  * intercepted (fall through to real fstatat). */
 int proc_intercept_stat(const char *path, struct stat *mac_st);
+
+/* Supported directory views: 1 = proc root, 2 = current process,
+ * 3 = guest descriptor table, 4 = thread group; 0 = not supported. */
+int proc_directory_kind(const char *path);
+int proc_task_tids(int64_t *out, size_t capacity);
 
 #endif /* PROC_EMULATION_H */

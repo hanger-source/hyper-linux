@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* syscall_internal.h — Shared helpers for syscall modules
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -85,6 +86,11 @@ void fd_mark_closed_unlocked(int fd);
 int fd_snapshot_and_close(int fd, fd_entry_t *out);
 
 /* ---------- Translation helpers ---------- */
+
+/* The guest runs as uid/gid 1000. Native ownership and peer credentials
+ * must use the same identity view; other native identities are unmapped. */
+uint32_t host_uid_to_linux(uint32_t uid);
+uint32_t host_gid_to_linux(uint32_t gid);
 
 /* Convert macOS errno to negative Linux errno. */
 int64_t linux_errno(void);

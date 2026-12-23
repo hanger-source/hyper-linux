@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* test-net.c — Test AF_INET/AF_INET6 networking syscalls
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -18,11 +19,62 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <poll.h>
+
+/* Polling a failed nonblocking connect must leave SO_ERROR for its owner.
+ * Use a closed loopback port so this can run without external networking. */
+static int check_refused_connect(void) {
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)
+    };
+    socklen_t len = sizeof(addr);
+    int port = socket(AF_INET, SOCK_STREAM, 0);
+    if (port < 0) return -1;
+    int bound = bind(port, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+                getsockname(port, (struct sockaddr *)&addr, &len) == 0;
+    close(port);
+    if (!bound) return -1;
+
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    int result = -1;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 ||
+        errno != EINPROGRESS) goto out;
+    struct pollfd p = { .fd = fd, .events = POLLOUT };
+    if (poll(&p, 1, 2000) != 1 || p.revents != (POLLOUT | POLLHUP | POLLERR)) {
+        printf("first revents=0x%x ", p.revents);
+        goto out;
+    }
+    p.events = POLLIN;
+    if (poll(&p, 1, 0) != 1 || p.revents != (POLLIN | POLLHUP | POLLERR)) {
+        printf("second revents=0x%x ", p.revents);
+        goto out;
+    }
+    int err = 0;
+    len = sizeof(err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) || err != ECONNREFUSED) {
+        printf("SO_ERROR=%d ", err);
+        goto out;
+    }
+    p.events = POLLOUT;
+    if (poll(&p, 1, 0) != 1 || p.revents != (POLLOUT | POLLHUP)) {
+        printf("consumed revents=0x%x ", p.revents);
+        goto out;
+    }
+    result = 0;
+out:
+    close(fd);
+    return result;
+}
 
 int main(void) {
     int passes = 0, fails = 0;
 
     printf("test-net: AF_INET/AF_INET6 networking tests\n");
+
+    TEST("poll refused TCP connect");
+    if (check_refused_connect() == 0) PASS();
+    else FAIL("readiness or pending SO_ERROR");
 
     /* Test TCP self-connect: server binds, client connects, exchange data */
     TEST("TCP self-connect");

@@ -1,10 +1,12 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* thread.h — Per-thread state for Linux threading support in hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
  * SPDX-License-Identifier: Apache-2.0
  *
- * Maintains a table of guest threads. Each thread has its own HVF vCPU
- * running on a dedicated host pthread. The main thread is registered at
+ * Maintains a table of guest threads, each on a dedicated host pthread.
+ * Blocking threads can release their HVF vCPU until the syscall returns.
+ * The main thread is registered at
  * startup; worker threads are added via clone(CLONE_THREAD). A
  * _Thread_local pointer provides O(1) access to the current thread's
  * entry from any syscall handler.
@@ -22,7 +24,7 @@
 #include "syscall.h"  /* linux_user_pt_regs_t */
 
 /* Maximum number of concurrent guest threads in one VM. */
-#define MAX_THREADS 64
+#define MAX_THREADS 256
 
 /* Per-thread state. One entry per guest thread (main + workers). */
 typedef struct {
@@ -104,7 +106,7 @@ void thread_register_main(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
 /* Allocate a new thread table slot for the given TID.
  * Returns a pointer to the entry, or NULL if the table is full.
  * The caller must fill in vcpu, vexit, host_thread, sp_el1. */
-thread_entry_t *thread_alloc(int64_t tid);
+thread_entry_t *thread_alloc(int64_t tid, int share_vcpus);
 
 /* Mark a thread as inactive and release its table slot. */
 void thread_deactivate(thread_entry_t *t);
@@ -113,6 +115,17 @@ void thread_deactivate(thread_entry_t *t);
  * valid, so ownership is tracked separately by vcpu_valid. */
 void thread_publish_vcpu(thread_entry_t *t, hv_vcpu_t vcpu,
                          hv_vcpu_exit_t *vexit);
+
+/* Create on the owning pthread, waiting for an HVF slot if necessary.
+ * Returns zero if exit_group cancels the wait. */
+int thread_create_vcpu(thread_entry_t *t);
+
+/* Save/release the current vCPU before a host-side blocking syscall.
+ * Resume restores all execution state on a newly created handle.
+ * Only enabled under thread pressure; callers must not access the old
+ * handle between these calls. Resume returns zero on exit_group. */
+int thread_suspend_vcpu(void);
+int thread_resume_vcpu(void);
 
 /* Remove a published vCPU from the shared table and destroy it while holding
  * the table lock. Returns non-zero when it retired a live handle. */
@@ -142,6 +155,7 @@ int thread_active_count(void);
  * (GUEST_IPA_BASE + SHIM_DATA_BASE + 2MB) is the main thread's SP_EL1;
  * each subsequent thread subtracts 4KB. Returns the IPA, or 0 on failure. */
 uint64_t thread_alloc_sp_el1(void);
+void thread_free_sp_el1(uint64_t sp);
 
 /* Iterate over all active threads, calling fn(entry, ctx) for each.
  * Holds the thread table lock during iteration. */

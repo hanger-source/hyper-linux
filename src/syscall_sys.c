@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* syscall_sys.c — System info and identity syscall handlers for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -10,7 +11,9 @@
 #include "syscall_sys.h"
 #include "syscall.h"
 #include "syscall_internal.h"
+#include "syscall_proc.h"
 #include "guest.h"
+#include "thread.h"
 #include "vfs.h"
 
 #include <string.h>
@@ -24,6 +27,67 @@
 #include <mach/mach.h>
 
 /* ---------- System info syscall handlers ---------- */
+
+typedef struct {
+    uint32_t version;
+    int32_t pid;
+} linux_cap_header_t;
+
+typedef struct {
+    uint32_t effective;
+    uint32_t permitted;
+    uint32_t inheritable;
+} linux_cap_data_t;
+
+static int cap_header(guest_t *g, uint64_t addr, linux_cap_header_t *header) {
+    if (!addr || guest_read(g, addr, header, sizeof(*header)) < 0)
+        return -LINUX_EFAULT;
+    switch (header->version) {
+    case 0x19980330: return 1;
+    case 0x20071026:
+    case 0x20080522: return 2;
+    default:
+        header->version = 0x20080522;
+        if (guest_write(g, addr, &header->version, sizeof(header->version)) < 0)
+            return -LINUX_EFAULT;
+        return -LINUX_EINVAL;
+    }
+}
+
+int64_t sys_capget(guest_t *g, uint64_t header_gva, uint64_t data_gva) {
+    linux_cap_header_t header;
+    int words = cap_header(g, header_gva, &header);
+    /* Linux permits a NULL data pointer when discovering the ABI version. */
+    if (!data_gva && (words > 0 || words == -LINUX_EINVAL)) return 0;
+    if (words < 0) return words;
+    if (header.pid < 0) return -LINUX_EINVAL;
+    if (header.pid && header.pid != proc_get_pid() &&
+        !thread_find_live_tid(header.pid))
+        return -LINUX_ESRCH;
+
+    /* Guests start without Linux capabilities; no host privilege is exposed. */
+    linux_cap_data_t data[2] = {{0}};
+    if (guest_write(g, data_gva, data, (size_t)words * sizeof(data[0])) < 0)
+        return -LINUX_EFAULT;
+    return 0;
+}
+
+int64_t sys_capset(guest_t *g, uint64_t header_gva, uint64_t data_gva) {
+    linux_cap_header_t header;
+    int words = cap_header(g, header_gva, &header);
+    if (words < 0) return words;
+    int64_t tid = current_thread ? current_thread->guest_tid : proc_get_pid();
+    if (header.pid && header.pid != tid) return -LINUX_EPERM;
+    linux_cap_data_t data[2];
+    if (!data_gva ||
+        guest_read(g, data_gva, data, (size_t)words * sizeof(data[0])) < 0)
+        return -LINUX_EFAULT;
+    for (int i = 0; i < words; i++) {
+        if (data[i].effective || data[i].permitted || data[i].inheritable)
+            return -LINUX_EPERM;
+    }
+    return 0;
+}
 
 int64_t sys_uname(guest_t *g, uint64_t buf_gva) {
     linux_utsname_t uts;
@@ -84,11 +148,10 @@ int64_t sys_getcwd(guest_t *g, uint64_t buf_gva, uint64_t size) {
 int64_t sys_sched_getaffinity(guest_t *g, int pid, uint64_t size,
                               uint64_t mask_gva) {
     (void)pid;
-    /* Return a 1-CPU affinity mask for simplicity.
-     * sched_setaffinity is not implemented; all threads see CPU 0. */
+    /* Keep the affinity mask consistent with sysfs and /proc. */
     if (size < 8) return -LINUX_EINVAL;
 
-    uint64_t mask = 1;  /* CPU 0 only */
+    uint64_t mask = (UINT64_C(1) << GUEST_CPU_COUNT) - 1;
     if (guest_write(g, mask_gva, &mask, 8) < 0)
         return -LINUX_EFAULT;
 
@@ -121,7 +184,7 @@ int64_t sys_getgroups(guest_t *g, int size, uint64_t list_gva) {
     /* Linux uses uint32_t for gid_t on aarch64 */
     uint32_t linux_groups[64];
     for (int i = 0; i < ngroups; i++)
-        linux_groups[i] = (uint32_t)groups[i];
+        linux_groups[i] = host_gid_to_linux(groups[i]);
 
     if (guest_write(g, list_gva, linux_groups, (size_t)ngroups * 4) < 0)
         return -LINUX_EFAULT;

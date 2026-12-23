@@ -1,18 +1,20 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* test-signal-thread.c — Signal + thread interaction tests
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Tests signal delivery via tgkill, multiple sequential signals,
- * and signal mask operations. Avoids concurrent thread + signal
- * delivery which requires per-thread signal masks (not yet implemented).
+ * signal mask operations, and interruption of a syscall-free loop.
  *
  * Syscalls exercised: tgkill(131), kill(129), rt_sigaction(134),
  *                     rt_sigprocmask(135), getpid(172), gettid(178)
  */
 #include "test-harness.h"
 #include "raw-syscall.h"
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -173,6 +175,44 @@ static void test_sa_resethand(void) {
         FAIL("handler not reset to SIG_DFL");
 }
 
+/* ---------- Test 6: preemption while executing user code ---------- */
+
+static atomic_int spin_tid;
+
+static void *interrupt_spinner(void *arg) {
+    (void)arg;
+    int tid;
+    while (!(tid = atomic_load(&spin_tid)))
+        ;
+    return (void *)(intptr_t)raw_tgkill(raw_getpid(), tid, SIGUSR1);
+}
+
+static void test_tgkill_busy_thread(void) {
+    TEST("tgkill interrupts a busy thread");
+    struct sigaction sa = {0};
+    sa.sa_handler = sigusr1_handler;
+    sigemptyset(&sa.sa_mask);
+    sig_received = sig_receiver_tid = 0;
+    const int tid = (int)raw_gettid();
+    pthread_t sender;
+    if (sigaction(SIGUSR1, &sa, NULL) || pthread_create(&sender, NULL, interrupt_spinner, NULL)) {
+        FAIL("could not start sender");
+        return;
+    }
+
+    /* No syscalls between publishing the TID and observing the handler.
+     * Delivery on the next syscall (including pthread_join) is too late. */
+    atomic_store(&spin_tid, tid);
+    for (unsigned i = 0; i < 500000000 && !sig_received; ++i)
+        ;
+    int interrupted = sig_received && sig_receiver_tid == tid;
+    void *result;
+    if (pthread_join(sender, &result) == 0 && !result && interrupted)
+        PASS();
+    else
+        FAIL("did not resume the interrupted loop");
+}
+
 /* ---------- Main ---------- */
 
 int main(void) {
@@ -183,6 +223,7 @@ int main(void) {
     test_signal_block_unblock();
     test_tgkill_bad_tid();
     test_sa_resethand();
+    test_tgkill_busy_thread();
 
     SUMMARY("test-signal-thread");
     return fails > 0 ? 1 : 0;

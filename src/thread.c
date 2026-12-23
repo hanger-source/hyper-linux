@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* thread.c — Per-thread state for Linux threading support in hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -10,6 +11,7 @@
 #include "thread.h"
 #include "guest.h"   /* SHIM_DATA_BASE, BLOCK_2MB, GUEST_IPA_BASE */
 #include "hv_util.h" /* vcpu_get_gpr, vcpu_get_sysreg */
+#include "gdb_stub.h"
 
 /* From syscall_signal.h — included here directly to avoid pulling in
  * the full signal header (macOS defines sa_handler as a macro that
@@ -19,16 +21,46 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdatomic.h>
+
+extern _Atomic int exit_group_requested;
 
 /* ---------- Thread table ---------- */
 
 static thread_entry_t thread_table[MAX_THREADS];
 static pthread_mutex_t thread_lock = PTHREAD_MUTEX_INITIALIZER; /* Lock order: 5 */
+static pthread_cond_t vcpu_available = PTHREAD_COND_INITIALIZER;
+static uint32_t max_vcpus;
 
 /* Bitmask tracking allocated SP_EL1 slots. Bit N set = slot N in use.
- * MAX_THREADS=64 fits exactly in a uint64_t. Slot 0 is the main thread
+ * Slot 0 is the main thread
  * (top of shim data region); each subsequent slot is 4KB below. */
-static uint64_t sp_el1_allocated = 0;
+static uint64_t sp_el1_allocated[MAX_THREADS / 64];
+_Static_assert(MAX_THREADS % 64 == 0 && MAX_THREADS * 4096 <= BLOCK_2MB,
+               "thread stacks must fit in the shim data region");
+
+/* State at HVC #5, including the shim's in-progress EL1 exception frame. */
+static const hv_sys_reg_t saved_sysregs[] = {
+    HV_SYS_REG_VBAR_EL1, HV_SYS_REG_MAIR_EL1, HV_SYS_REG_TCR_EL1,
+    HV_SYS_REG_TTBR0_EL1, HV_SYS_REG_TTBR1_EL1, HV_SYS_REG_CPACR_EL1,
+    HV_SYS_REG_SCTLR_EL1, HV_SYS_REG_SP_EL0, HV_SYS_REG_SP_EL1,
+    HV_SYS_REG_TPIDR_EL0, HV_SYS_REG_TPIDRRO_EL0, HV_SYS_REG_TPIDR_EL1,
+    HV_SYS_REG_CONTEXTIDR_EL1, HV_SYS_REG_ELR_EL1, HV_SYS_REG_SPSR_EL1,
+    HV_SYS_REG_ESR_EL1, HV_SYS_REG_FAR_EL1, HV_SYS_REG_CNTKCTL_EL1,
+    HV_SYS_REG_CNTV_CTL_EL0, HV_SYS_REG_CNTV_CVAL_EL0,
+    HV_SYS_REG_APIAKEYLO_EL1, HV_SYS_REG_APIAKEYHI_EL1,
+    HV_SYS_REG_APIBKEYLO_EL1, HV_SYS_REG_APIBKEYHI_EL1,
+    HV_SYS_REG_APDAKEYLO_EL1, HV_SYS_REG_APDAKEYHI_EL1,
+    HV_SYS_REG_APDBKEYLO_EL1, HV_SYS_REG_APDBKEYHI_EL1,
+    HV_SYS_REG_APGAKEYLO_EL1, HV_SYS_REG_APGAKEYHI_EL1,
+};
+static _Thread_local struct {
+    uint64_t regs[HV_REG_CPSR + 1];
+    hv_simd_fp_uchar16_t simd[32];
+    uint64_t sysregs[sizeof(saved_sysregs) / sizeof(saved_sysregs[0])];
+    bool vtimer_mask;
+    uint64_t vtimer_offset;
+} suspended_cpu;
 
 /* Per-thread pointer to the current thread's entry. Set once when a
  * host pthread starts running a guest vCPU. Syscall handlers read this
@@ -40,7 +72,8 @@ _Thread_local thread_entry_t *current_thread = NULL;
 void thread_init(void) {
     pthread_mutex_lock(&thread_lock);
     memset(thread_table, 0, sizeof(thread_table));
-    sp_el1_allocated = 0;
+    memset(sp_el1_allocated, 0, sizeof(sp_el1_allocated));
+    HV_CHECK(hv_vm_get_max_vcpu_count(&max_vcpus));
     current_thread = NULL;
     pthread_mutex_unlock(&thread_lock);
 }
@@ -62,8 +95,10 @@ void thread_register_main(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
     t->on_altstack     = 0;
     thread_ptrace_init(t);
 
-    /* Slot 0 is consumed by main thread */
-    sp_el1_allocated = 1ULL;
+    uint64_t top = GUEST_IPA_BASE + SHIM_DATA_BASE + BLOCK_2MB;
+    unsigned slot = (unsigned)((top - sp_el1) / 4096);
+    if (slot < MAX_THREADS)
+        sp_el1_allocated[slot / 64] |= 1ULL << (slot % 64);
 
     pthread_mutex_unlock(&thread_lock);
 
@@ -71,11 +106,13 @@ void thread_register_main(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
     current_thread = t;
 }
 
-thread_entry_t *thread_alloc(int64_t tid) {
+thread_entry_t *thread_alloc(int64_t tid, int share_vcpus) {
     thread_entry_t *result = NULL;
 
     pthread_mutex_lock(&thread_lock);
-    for (int i = 0; i < MAX_THREADS; i++) {
+    int limit = share_vcpus || max_vcpus > MAX_THREADS
+        ? MAX_THREADS : (int)max_vcpus;
+    for (int i = 0; i < limit; i++) {
         if (!thread_table[i].active) {
             thread_entry_t *t = &thread_table[i];
             memset(t, 0, sizeof(*t));
@@ -100,7 +137,13 @@ static void thread_free_sp_el1_locked(uint64_t sp) {
     if (sp > top) return;
     int slot = (int)((top - sp) / 4096);
     if (slot >= 0 && slot < MAX_THREADS)
-        sp_el1_allocated &= ~(1ULL << slot);
+        sp_el1_allocated[slot / 64] &= ~(1ULL << (slot % 64));
+}
+
+void thread_free_sp_el1(uint64_t sp) {
+    pthread_mutex_lock(&thread_lock);
+    thread_free_sp_el1_locked(sp);
+    pthread_mutex_unlock(&thread_lock);
 }
 
 void thread_deactivate(thread_entry_t *t) {
@@ -148,6 +191,61 @@ void thread_publish_vcpu(thread_entry_t *t, hv_vcpu_t vcpu,
     pthread_mutex_unlock(&thread_lock);
 }
 
+int thread_create_vcpu(thread_entry_t *t) {
+    pthread_mutex_lock(&thread_lock);
+    for (;;) {
+        if (atomic_load(&exit_group_requested)) {
+            pthread_mutex_unlock(&thread_lock);
+            return 0;
+        }
+        uint32_t live = 0;
+        for (int i = 0; i < MAX_THREADS; i++)
+            live += thread_table[i].vcpu_valid != 0;
+        if (live < max_vcpus) break;
+        pthread_cond_wait(&vcpu_available, &thread_lock);
+    }
+    HV_CHECK(hv_vcpu_create(&t->vcpu, &t->vexit, NULL));
+    t->vcpu_valid = 1;
+    pthread_mutex_unlock(&thread_lock);
+    return 1;
+}
+
+int thread_suspend_vcpu(void) {
+    thread_entry_t *t = current_thread;
+    if (!t || !t->vcpu_valid || t->ptraced ||
+        thread_active_count() < (int)(max_vcpus / 2))
+        return 0;
+    for (unsigned i = 0; i <= HV_REG_CPSR; i++)
+        HV_CHECK(hv_vcpu_get_reg(t->vcpu, (hv_reg_t)i, &suspended_cpu.regs[i]));
+    for (unsigned i = 0; i < 32; i++)
+        HV_CHECK(hv_vcpu_get_simd_fp_reg(t->vcpu, HV_SIMD_FP_REG_Q0 + i,
+                                       &suspended_cpu.simd[i]));
+    for (unsigned i = 0; i < sizeof(saved_sysregs) / sizeof(saved_sysregs[0]); i++)
+        HV_CHECK(hv_vcpu_get_sys_reg(t->vcpu, saved_sysregs[i],
+                                   &suspended_cpu.sysregs[i]));
+    HV_CHECK(hv_vcpu_get_vtimer_mask(t->vcpu, &suspended_cpu.vtimer_mask));
+    HV_CHECK(hv_vcpu_get_vtimer_offset(t->vcpu, &suspended_cpu.vtimer_offset));
+    thread_retire_vcpu(t);
+    return 1;
+}
+
+int thread_resume_vcpu(void) {
+    thread_entry_t *t = current_thread;
+    if (!thread_create_vcpu(t)) return 0;
+    for (unsigned i = 0; i < sizeof(saved_sysregs) / sizeof(saved_sysregs[0]); i++)
+        HV_CHECK(hv_vcpu_set_sys_reg(t->vcpu, saved_sysregs[i],
+                                   suspended_cpu.sysregs[i]));
+    for (unsigned i = 0; i < 32; i++)
+        HV_CHECK(hv_vcpu_set_simd_fp_reg(t->vcpu, HV_SIMD_FP_REG_Q0 + i,
+                                       suspended_cpu.simd[i]));
+    for (unsigned i = 0; i <= HV_REG_CPSR; i++)
+        HV_CHECK(hv_vcpu_set_reg(t->vcpu, (hv_reg_t)i, suspended_cpu.regs[i]));
+    HV_CHECK(hv_vcpu_set_vtimer_offset(t->vcpu, suspended_cpu.vtimer_offset));
+    HV_CHECK(hv_vcpu_set_vtimer_mask(t->vcpu, suspended_cpu.vtimer_mask));
+    if (gdb_stub_is_active()) gdb_stub_sync_debug_regs(t->vcpu);
+    return 1;
+}
+
 int thread_retire_vcpu(thread_entry_t *t) {
     int retired = 0;
     if (!t) return 0;
@@ -162,6 +260,7 @@ int thread_retire_vcpu(thread_entry_t *t) {
         t->vcpu_valid = 0;
         t->vexit = NULL;
         HV_CHECK(hv_vcpu_destroy(vcpu));
+        pthread_cond_broadcast(&vcpu_available);
         retired = 1;
     }
     pthread_mutex_unlock(&thread_lock);
@@ -264,17 +363,19 @@ uint64_t thread_alloc_sp_el1(void) {
     pthread_mutex_lock(&thread_lock);
 
     /* Find the first free slot (lowest clear bit in the bitmask). */
-    uint64_t free_mask = ~sp_el1_allocated;
-    if (free_mask == 0) {
-        fprintf(stderr, "thread: SP_EL1 slots exhausted\n");
-    } else {
-        int slot = __builtin_ctzll(free_mask);
+    for (int word = 0; word < MAX_THREADS / 64; word++) {
+        uint64_t free_mask = ~sp_el1_allocated[word];
+        if (free_mask == 0) continue;
+        int bit = __builtin_ctzll(free_mask);
+        int slot = word * 64 + bit;
         /* Main thread's SP_EL1 = IPA_BASE + SHIM_DATA_BASE + 2MB.
          * Each subsequent thread is 4KB below. */
         uint64_t top = GUEST_IPA_BASE + SHIM_DATA_BASE + BLOCK_2MB;
         sp = top - (uint64_t)slot * 4096;
-        sp_el1_allocated |= (1ULL << slot);
+        sp_el1_allocated[word] |= (1ULL << bit);
+        break;
     }
+    if (!sp) fprintf(stderr, "thread: SP_EL1 slots exhausted\n");
 
     pthread_mutex_unlock(&thread_lock);
 
@@ -357,6 +458,7 @@ void thread_interrupt_all(void) {
      * HV_EXIT_REASON_CANCELED and check for pending signals. */
     if (count > 0)
         hv_vcpus_exit(vcpus, (uint32_t)count);
+    pthread_cond_broadcast(&vcpu_available);
     pthread_mutex_unlock(&thread_lock);
 }
 

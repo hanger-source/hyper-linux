@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* proc_emulation.c — /proc and /dev path emulation for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -22,6 +23,7 @@
 #include "syscall.h"         /* linux_utmpx_t, FD_CLOSED, FD_STDIO, FD_REGULAR */
 #include "guest.h"
 #include "thread.h"          /* thread_active_count */
+#include "trace.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +37,10 @@
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <sys/param.h>
+#include <sys/socket.h>
+#include <net/route.h>
+#include <net/if.h>
+#include <netinet/in.h>
 
 /* Create a synthetic file from a buffer. Returns a host fd positioned at
  * the start, or -1 on failure. Caller owns the returned fd.
@@ -44,23 +50,180 @@ static int proc_synthetic_fd(const void *data, size_t len) {
     char template[] = "/tmp/hl-proc-XXXXXX";
     int fd = mkstemp(template);
     if (fd < 0) return -1;
+    int readonly = open(template, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int open_error = errno;
     unlink(template);  /* Delete on close; fd keeps it alive */
+    if (readonly < 0) { close(fd); errno = open_error; return -1; }
+    struct stat writer, reader;
+    if (fstat(fd, &writer) < 0 || fstat(readonly, &reader) < 0 ||
+        writer.st_dev != reader.st_dev || writer.st_ino != reader.st_ino) {
+        close(fd); close(readonly); errno = EIO; return -1;
+    }
 
     const uint8_t *p = data;
     size_t remaining = len;
     while (remaining > 0) {
         ssize_t n = write(fd, p, remaining);
-        if (n <= 0) { close(fd); return -1; }
+        if (n <= 0) {
+            int error = n < 0 ? errno : EIO;
+            close(fd); close(readonly); errno = error; return -1;
+        }
         p += n;
         remaining -= n;
     }
-    lseek(fd, 0, SEEK_SET);  /* Rewind so first read starts at beginning */
+    close(fd);
+    return readonly;
+}
+
+/* Darwin's read-only IPv4 RIB uses 32-bit sockaddr alignment. Translate its
+ * global forwarding routes; local/ARP entries belong to separate Linux views. */
+static int proc_routes_fd(void) {
+    int mib[] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP2, 0 };
+    size_t size = 0;
+    if (sysctl(mib, 6, NULL, &size, NULL, 0) < 0) return -1;
+    if (size > 8 * 1024 * 1024) { errno = EOVERFLOW; return -1; }
+    size_t capacity = size + size / 4 + 1024;
+    unsigned char *table = malloc(capacity);
+    if (!table) return -1;
+    size = capacity;
+    if (sysctl(mib, 6, table, &size, NULL, 0) < 0) {
+        int error = errno; free(table); errno = error; return -1;
+    }
+    capacity = 160 * (size / sizeof(struct rt_msghdr2) + 1) + 256;
+    char *output = malloc(capacity);
+    if (!output) { free(table); return -1; }
+    size_t used = (size_t)snprintf(output, capacity,
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n");
+    unsigned routes = 0;
+    int error = 0;
+    for (size_t offset = 0; offset < size;) {
+        if (size - offset < sizeof(struct rt_msghdr2)) { error = EPROTO; break; }
+        const struct rt_msghdr2 *route = (const void *)(table + offset);
+        if (route->rtm_msglen < sizeof(*route) || route->rtm_msglen > size - offset) {
+            error = EPROTO; break;
+        }
+        const unsigned char *cursor = (const void *)(route + 1);
+        const unsigned char *end = table + offset + route->rtm_msglen;
+        const struct sockaddr *addresses[RTAX_MAX] = {0};
+        for (int i = 0; i < RTAX_MAX; i++) {
+            if (!(route->rtm_addrs & (1 << i))) continue;
+            if ((size_t)(end - cursor) < 2) { error = EPROTO; break; }
+            const struct sockaddr *address = (const void *)cursor;
+            size_t step = address->sa_len ? ((size_t)address->sa_len + 3) & ~(size_t)3 : 4;
+            if (step > (size_t)(end - cursor)) { error = EPROTO; break; }
+            addresses[i] = address;
+            cursor += step;
+        }
+        if (error) break;
+        offset += route->rtm_msglen;
+        const struct sockaddr *destination = addresses[RTAX_DST];
+        if (route->rtm_version != RTM_VERSION || !destination ||
+            destination->sa_family != AF_INET ||
+            !(route->rtm_flags & RTF_UP) ||
+            (route->rtm_flags & (RTF_LOCAL | RTF_LLINFO | RTF_IFSCOPE))) continue;
+        /* An absent native mask means /32, even without RTF_HOST. The
+         * default route instead carries an explicit zero-length mask. */
+        uint32_t ipv4[3] = {0, 0, addresses[RTAX_NETMASK] ? 0 : UINT32_MAX};
+        const int indices[] = { RTAX_DST, RTAX_GATEWAY, RTAX_NETMASK };
+        for (int i = 0; i < 3; i++) {
+            const struct sockaddr *address = addresses[indices[i]];
+            /* RIB netmasks encode the family byte as mask bits (often 255),
+             * rather than as an address family. Their length determines the
+             * significant prefix; missing bytes are zero. */
+            if (!address || (i != 2 && address->sa_family != AF_INET)) continue;
+            struct sockaddr_in in = {0};
+            size_t copy = address->sa_len < sizeof(in) ? address->sa_len : sizeof(in);
+            memcpy(&in, address, copy);
+            ipv4[i] = in.sin_addr.s_addr;
+        }
+        char name[IFNAMSIZ];
+        if (!if_indextoname(route->rtm_index, name)) { error = errno; break; }
+        unsigned flags = (unsigned)route->rtm_flags & (RTF_UP | RTF_GATEWAY | RTF_HOST);
+        if (route->rtm_flags & RTF_REJECT) flags |= 0x200;
+        if (ipv4[2] == UINT32_MAX) flags |= 4; /* Linux RTF_HOST */
+        if (!(flags & RTF_GATEWAY)) ipv4[1] = 0;
+        int written = snprintf(output + used, capacity - used,
+            "%s\t%08X\t%08X\t%04X\t%u\t%u\t%u\t%08X\t%u\t0\t0\n",
+            name, ipv4[0], ipv4[1], flags, (unsigned)route->rtm_refcnt,
+            (unsigned)route->rtm_use, route->rtm_rmx.rmx_hopcount,
+            ipv4[2], route->rtm_rmx.rmx_mtu);
+        if (written < 0 || (size_t)written >= capacity - used) { error = EOVERFLOW; break; }
+        used += (size_t)written;
+        routes++;
+    }
+    int fd = -1;
+    if (!error) {
+        fd = proc_synthetic_fd(output, used);
+        if (fd < 0) error = errno;
+        else hl_trace(HL_TRACE_NET, "proc IPv4 route snapshot entries=%u bytes=%zu", routes, used);
+    }
+    free(output);
+    free(table);
+    if (error) errno = error;
     return fd;
+}
+
+static const char *proc_self_path(const char *path, char *buf, size_t size) {
+    char own[64];
+    snprintf(own, sizeof(own), "/proc/%lld", (long long)proc_get_pid());
+    size_t prefix = strlen(own);
+    if (strncmp(path, own, prefix) ||
+        (path[prefix] != '/' && path[prefix] != '\0'))
+        return path;
+    int len = snprintf(buf, size, "/proc/self%s", path + prefix);
+    return len >= 0 && (size_t)len < size ? buf : path;
+}
+
+int proc_directory_kind(const char *path) {
+    char self_path[LINUX_PATH_MAX];
+    path = proc_self_path(path, self_path, sizeof(self_path));
+    char normalized[LINUX_PATH_MAX];
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') len--;
+    if (len >= sizeof(normalized)) return 0;
+    memcpy(normalized, path, len);
+    normalized[len] = '\0';
+    if (!strcmp(normalized, "/proc")) return 1;
+    if (!strcmp(normalized, "/proc/self")) return 2;
+    if (!strcmp(normalized, "/proc/self/fd")) return 3;
+    if (!strcmp(normalized, "/proc/self/task")) return 4;
+    return 0;
+}
+
+typedef struct {
+    int64_t *out;
+    size_t capacity;
+    int count;
+} proc_task_list_t;
+
+static void proc_task_collect(thread_entry_t *thread, void *opaque) {
+    proc_task_list_t *list = opaque;
+    if (thread->is_vm_clone) return;
+    if ((size_t)list->count < list->capacity)
+        list->out[list->count] = thread->guest_tid;
+    list->count++;
+}
+
+int proc_task_tids(int64_t *out, size_t capacity) {
+    proc_task_list_t list = { out, capacity, 0 };
+    thread_for_each(proc_task_collect, &list);
+    return list.count;
 }
 
 int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int mode) {
     (void)mode;
     (void)linux_flags;
+    char self_path[LINUX_PATH_MAX];
+    path = proc_self_path(path, self_path, sizeof(self_path));
+
+    if (!strcmp(path, "/proc/net/route")) {
+        if ((linux_flags & (LINUX_O_WRONLY | LINUX_O_RDWR)) != LINUX_O_RDONLY ||
+            (linux_flags & (LINUX_O_CREAT | LINUX_O_TRUNC | LINUX_O_APPEND))) {
+            errno = EACCES;
+            return -1;
+        }
+        return proc_routes_fd();
+    }
 
     /* /dev/null -> host /dev/null */
     if (strcmp(path, "/dev/null") == 0) {
@@ -114,13 +277,20 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
         return fd >= 0 ? fd : -1;
     }
 
+    /* glibc obtains _SC_NPROCESSORS_ONLN here, musl uses affinity. */
+    if (strcmp(path, "/sys/devices/system/cpu/online") == 0 ||
+        strcmp(path, "/sys/devices/system/cpu/present") == 0 ||
+        strcmp(path, "/sys/devices/system/cpu/possible") == 0) {
+        char cpus[32];
+        int len = snprintf(cpus, sizeof(cpus), "0-%d\n", GUEST_CPU_COUNT - 1);
+        return proc_synthetic_fd(cpus, len);
+    }
+
     /* /proc/cpuinfo -> synthetic file with CPU count */
     if (strcmp(path, "/proc/cpuinfo") == 0) {
-        int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
-        if (ncpu < 1) ncpu = 1;
         char buf[4096];
         int off = 0;
-        for (int i = 0; i < ncpu && off < (int)sizeof(buf) - 256; i++) {
+        for (int i = 0; i < GUEST_CPU_COUNT && off < (int)sizeof(buf) - 256; i++) {
             off += snprintf(buf + off, sizeof(buf) - off,
                 "processor\t: %d\n"
                 "BogoMIPS\t: 48.00\n"
@@ -666,15 +836,14 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
         size_t bt_len = sizeof(boottime);
         int mib[2] = { CTL_KERN, KERN_BOOTTIME };
         sysctl(mib, 2, &boottime, &bt_len, NULL, 0);
-        int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
-        if (ncpu < 1) ncpu = 1;
         char buf[4096];
         int off = 0;
         /* Aggregate CPU line (user, nice, system, idle, iowait, irq, softirq) */
         off += snprintf(buf + off, sizeof(buf) - off,
-            "cpu  1000 0 500 50000 0 0 0 0 0 0\n");
+            "cpu  %d 0 %d %d 0 0 0 0 0 0\n",
+            GUEST_CPU_COUNT * 100, GUEST_CPU_COUNT * 50, GUEST_CPU_COUNT * 5000);
         /* Per-CPU lines */
-        for (int i = 0; i < ncpu && off < (int)sizeof(buf) - 128; i++) {
+        for (int i = 0; i < GUEST_CPU_COUNT && off < (int)sizeof(buf) - 128; i++) {
             off += snprintf(buf + off, sizeof(buf) - off,
                 "cpu%d 100 0 50 5000 0 0 0 0 0 0\n", i);
         }
@@ -713,10 +882,24 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
         return proc_synthetic_fd(buf, len);
     }
 
+    if (strncmp(path, "/proc/", 6) == 0)
+        hl_trace(HL_TRACE_PROC, "unsupported open path=%s flags=0x%x",
+                 path, linux_flags);
     return -2;  /* Not intercepted */
 }
 
 int proc_intercept_stat(const char *path, struct stat *st) {
+    char self_path[LINUX_PATH_MAX];
+    path = proc_self_path(path, self_path, sizeof(self_path));
+    if (proc_directory_kind(path)) {
+        memset(st, 0, sizeof(*st));
+        st->st_mode = S_IFDIR | 0555;
+        st->st_nlink = 2 + (proc_directory_kind(path) == 4
+                            ? proc_task_tids(NULL, 0) : 0);
+        st->st_uid = 1000;
+        st->st_gid = 1000;
+        return 0;
+    }
     /* Intercept stat for /proc paths that we emulate via proc_intercept_open.
      * Without this, Haskell's getFileStatus on /proc/self/io fails before
      * it ever tries to open the file (GHC checks existence via stat first).
@@ -741,6 +924,9 @@ int proc_intercept_stat(const char *path, struct stat *st) {
         "/proc/filesystems",
         "/proc/sys/vm/mmap_min_addr",
         "/proc/sys/kernel/randomize_va_space",
+        "/sys/devices/system/cpu/online",
+        "/sys/devices/system/cpu/present",
+        "/sys/devices/system/cpu/possible",
         NULL,
     };
 
@@ -762,6 +948,12 @@ int proc_intercept_stat(const char *path, struct stat *st) {
         long n = strtol(path + 14, &endptr, 10);
         if (endptr == path + 14 || *endptr != '\0' ||
             n < 0 || n >= FD_TABLE_SIZE) { errno = EBADF; return -1; }
+        if (fd_table[n].type == FD_VIRTUAL_DIR) {
+            memset(st, 0, sizeof(*st));
+            st->st_mode = S_IFDIR | 0555;
+            st->st_nlink = 2;
+            return 0;
+        }
         int host_fd = fd_to_host((int)n);
         if (host_fd < 0) { errno = EBADF; return -1; }
         if (fstat(host_fd, st) < 0) return -1;
@@ -772,6 +964,8 @@ int proc_intercept_stat(const char *path, struct stat *st) {
 }
 
 int proc_intercept_readlink(const char *path, char *buf, size_t bufsiz) {
+    char self_path[LINUX_PATH_MAX];
+    path = proc_self_path(path, self_path, sizeof(self_path));
     /* /proc/self/exe -> path of current ELF binary */
     if (strcmp(path, "/proc/self/exe") == 0) {
         const char *exe = proc_get_elf_path();

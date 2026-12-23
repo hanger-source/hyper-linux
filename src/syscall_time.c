@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* syscall_time.c — Time and timer syscall handlers for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -9,7 +10,9 @@
 #include "syscall_time.h"
 #include "syscall.h"
 #include "syscall_internal.h"
+#include "syscall_proc.h"
 #include "syscall_signal.h"
+#include "thread.h"
 #include "guest.h"
 
 #include <errno.h>
@@ -42,8 +45,8 @@
  * macOS: REALTIME=0, MONOTONIC_RAW=4, MONOTONIC=6, PROCESS_CPUTIME=12, THREAD_CPUTIME=16
  *
  * Negative clock IDs encode Linux dynamic per-process/per-thread CPU clocks.
- * We translate pid=0 (self) clocks to the macOS equivalents; for other pids
- * we return -1 (no macOS equivalent). */
+ * A caller can identify itself with zero or with its explicit guest PID/TID.
+ * Never use the caller's clock for a different guest process or thread. */
 static int translate_clockid(int linux_clockid) {
     switch (linux_clockid) {
     case 0: return CLOCK_REALTIME;
@@ -55,13 +58,15 @@ static int translate_clockid(int linux_clockid) {
     case 6: return CLOCK_MONOTONIC;         /* CLOCK_MONOTONIC_COARSE */
     case 7: return CLOCK_MONOTONIC;         /* CLOCK_BOOTTIME (no suspend-aware clock on macOS) */
     default:
-        /* Handle Linux dynamic CPU clock IDs (negative values).
-         * Decode: pid = ~(clockid >> 3), perthread = clockid & 4
-         * Only support pid=0 (self); other pids have no macOS equivalent. */
-        if (linux_clockid < 0) {
+        /* Type 3 is reserved for fd clocks, not CPU clocks. */
+        if (linux_clockid < 0 && (linux_clockid & LINUX_CPUCLOCK_TYPE_MASK) != 3) {
             int pid = LINUX_CPUCLOCK_PID(linux_clockid);
-            if (pid != 0) return -1;  /* Can't query other process CPU times */
             int is_perthread = linux_clockid & LINUX_CPUCLOCK_PERTHREAD_MASK;
+            if (pid != 0) {
+                int64_t self = is_perthread && current_thread
+                    ? current_thread->guest_tid : proc_get_pid();
+                if (pid != self) return -1;
+            }
             return is_perthread ? CLOCK_THREAD_CPUTIME_ID
                                 : CLOCK_PROCESS_CPUTIME_ID;
         }

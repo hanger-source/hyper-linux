@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* syscall_exec.c — execve syscall handler for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -8,6 +9,7 @@
  * rebuilds page tables, and restarts at the new entry point.
  */
 #include "syscall_exec.h"
+#include "fork_ipc.h"
 #include "syscall_net.h"   /* hl_abstract_bind_release */
 #include "syscall_proc.h"    /* proc_set_elf_path, proc_get_shim_blob, proc_get_shim_size, SYSCALL_EXEC_HAPPENED */
 #include "syscall_internal.h" /* fd_table, FD_TABLE_SIZE */
@@ -23,6 +25,7 @@
 #include "syscall_inotify.h" /* inotify_close */
 #include "fd_object.h"       /* hl_descriptor_release, hl_open_file_release */
 #include "vfs.h"             /* hl_vfs_mode, hl_vfs_resolve_at */
+#include "trace.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -84,7 +87,20 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
         hl_vfs_resolve_t r;
         int rc = hl_vfs_resolve_at(LINUX_AT_FDCWD, guest_path, 1, 0, &r);
         if (rc < 0) return rc;
+        if (r.is_virtual && !strcmp(r.guest_abs, "/proc/self/exe")) {
+            const char *exe = proc_get_elf_path();
+            char realexe[LINUX_PATH_MAX], target[LINUX_PATH_MAX];
+            if (!exe) return -LINUX_ENOENT;
+            if (!realpath(exe, realexe)) return linux_errno();
+            /* Never turn a virtual proc link into a raw host-path escape. */
+            if (hl_vfs_host_to_guest(realexe, target, sizeof(target)) < 0)
+                return -LINUX_EACCES;
+            rc = hl_vfs_resolve_at(LINUX_AT_FDCWD, target, 1, 0, &r);
+            if (rc < 0) return rc;
+        }
         if (r.is_virtual) return -LINUX_EACCES;   /* nothing to exec there */
+        if (r.mount && (r.mount->flags & HL_MOUNT_NOEXEC))
+            return -LINUX_EACCES;
         snprintf(path, sizeof(path), "%s", r.host_path);
     } else {
         snprintf(path, sizeof(path), "%s", guest_path);
@@ -115,6 +131,21 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
         return -LINUX_EFAULT;
     }
     argv[argc] = NULL;
+    int no_sandbox = 0;
+    const char *process_type = "main";
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--no-sandbox") == 0) no_sandbox = 1;
+        if (strncmp(argv[i], "--type=", 7) == 0) {
+            const char *type = argv[i] + 7;
+            if (!strcmp(type, "zygote") || !strcmp(type, "renderer") ||
+                !strcmp(type, "utility") || !strcmp(type, "gpu-process"))
+                process_type = type;
+            else
+                process_type = "other";
+        }
+    }
+    hl_trace(HL_TRACE_PROC, "exec path=%s argc=%d no_sandbox=%d type=%s",
+             guest_path, argc, no_sandbox, process_type);
 
     int envc = 0;
     if (envp_gva != 0) {
@@ -197,23 +228,30 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
         int ni = 0;
         new_argv[ni++] = interp_start;
         if (interp_arg) new_argv[ni++] = interp_arg;
-        new_argv[ni++] = path;
+        new_argv[ni++] = guest_path;
         for (int i = 1; i < argc; i++)
             new_argv[ni++] = argv[i];
         new_argv[ni] = NULL;
 
-        /* Copy new argv into argv_buf for the recursive call */
+        /* Keep the original strings alive while prepending interpreter args. */
+        char *script_argv_buf = malloc(STR_BUF_SIZE);
+        if (!script_argv_buf) {
+            free(argv_buf); free(envp_buf);
+            return -LINUX_ENOMEM;
+        }
         size_t buf_off = 0;
         for (int i = 0; i < ni; i++) {
             size_t len = strlen(new_argv[i]);
             if (buf_off + len + 1 > STR_BUF_SIZE) {
-                free(argv_buf); free(envp_buf);
+                free(script_argv_buf); free(argv_buf); free(envp_buf);
                 return -LINUX_E2BIG;
             }
-            memcpy(argv_buf + buf_off, new_argv[i], len + 1);
-            argv[i] = argv_buf + buf_off;
+            memcpy(script_argv_buf + buf_off, new_argv[i], len + 1);
+            argv[i] = script_argv_buf + buf_off;
             buf_off += len + 1;
         }
+        free(argv_buf);
+        argv_buf = script_argv_buf;
         argv[ni] = NULL;
         argc = ni;
 
@@ -295,6 +333,12 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
             free(argv_buf); free(envp_buf);
             return -LINUX_ENOEXEC;
         }
+    }
+
+    if (fork_vfork_exec(g) < 0) {
+        free(argv_buf);
+        free(envp_buf);
+        return -LINUX_ENOMEM;
     }
 
     /* === POINT OF NO RETURN ===

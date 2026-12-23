@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* vfs.c — Deterministic guest VFS: mounts, virtual CWD, path resolver
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -538,6 +539,16 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
 
     if (normalize_guest(base) < 0) return -LINUX_EINVAL;
     snprintf(out->guest_abs, sizeof(out->guest_abs), "%s", base);
+
+    /* /proc is supplied by proc_emulation, including relative lookups through
+     * a synthetic dirfd. It has no host path under the sysroot bind. */
+    if (!strcmp(base, "/proc") || !strncmp(base, "/proc/", 6)) {
+        out->mount = &vfs_synthetic_dir_mount;
+        out->is_virtual = 1;
+        snprintf(out->host_path, sizeof(out->host_path), "%s", base);
+        out->phase = 2;
+        return 0;
+    }
 
     /* Symlink walk (bounded). For create_mode, do not require final exists. */
     int links = 0;

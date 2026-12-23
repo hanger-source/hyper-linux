@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* syscall.h — Linux aarch64 syscall dispatch for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -71,6 +72,8 @@
 #define SYS_fsync           82
 #define SYS_fdatasync       83
 #define SYS_utimensat       88
+#define SYS_capget          90
+#define SYS_capset          91
 #define SYS_exit            93
 #define SYS_exit_group      94
 #define SYS_waitid          95
@@ -313,6 +316,7 @@ typedef struct {
 #define LINUX_TIOCSCTTY   0x540E  /* → macOS TIOCSCTTY (same semantics) */
 #define LINUX_TIOCGWINSZ  0x5413  /* → macOS TIOCGWINSZ (same struct) */
 #define LINUX_FIONREAD    0x541B  /* → macOS FIONREAD (same semantics) */
+#define LINUX_FIONBIO     0x5421  /* int *: set/clear non-blocking I/O */
 #define LINUX_TIOCNOTTY   0x5422  /* → macOS TIOCNOTTY (same semantics) */
 #define LINUX_TIOCGSID    0x5429  /* → macOS TIOCGSID (same semantics) */
 
@@ -594,6 +598,8 @@ typedef struct {
 #define FD_OSS_DSP     12
 #define FD_OSS_MIXER   13
 #define FD_DEVICE      14
+#define FD_SEQPACKET   15
+#define FD_NETLINK     16
 
 /* Forward decls for open-file core (see fd_object.h). */
 struct hl_open_file;

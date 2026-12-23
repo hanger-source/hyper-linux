@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* syscall_net.c — Socket/networking syscalls for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -18,6 +19,11 @@
 #include "guest.h"           /* guest_ptr_avail */
 #include "syscall_stats.h"
 #include "trace.h"
+#include "seqpacket.h"
+#include "fd_object.h"
+#include "syscall_proc.h"
+#include "file_mmap.h"
+#include "netlink.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -26,6 +32,7 @@
 #include <errno.h>
 #include <stdlib.h>   /* getenv */
 #include <sys/socket.h>
+#include <arpa/nameser.h>
 #include <sys/un.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -33,6 +40,329 @@
 #include <sys/stat.h>
 #include <sys/file.h>   /* flock */
 #include <stddef.h>
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <net/if_dl.h>
+#include <net/if_types.h>
+#include <sys/ioctl.h>
+#include <limits.h>
+
+/* Linux aarch64 ifreq has a 24-byte union; Darwin's variable-length
+ * sockaddr records cannot be copied directly into the guest buffer. */
+int64_t hl_net_ifconf(guest_t *g, int host_fd, uint64_t arg) {
+    struct {
+        int32_t length;
+        uint32_t pad;
+        uint64_t buffer;
+    } conf;
+    if (guest_read(g, arg, &conf, sizeof(conf)) < 0)
+        return -LINUX_EFAULT;
+    if (conf.length < 0) return -LINUX_EINVAL;
+    int type;
+    socklen_t type_len = sizeof(type);
+    if (getsockopt(host_fd, SOL_SOCKET, SO_TYPE, &type, &type_len) < 0)
+        return -LINUX_ENOTTY;
+    struct ifaddrs *addresses;
+    if (getifaddrs(&addresses) < 0) return linux_errno();
+    int32_t used = 0;
+    int64_t result = 0;
+    for (struct ifaddrs *a = addresses; a; a = a->ifa_next) {
+        if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET) continue;
+        if (used > INT32_MAX - 40) {
+            result = -LINUX_EOVERFLOW;
+            break;
+        }
+        if (conf.buffer) {
+            if (conf.length - used < 40) break;
+            unsigned char record[40] = {0};
+            strlcpy((char *)record, a->ifa_name, 16);
+            uint16_t family = LINUX_AF_INET;
+            memcpy(record + 16, &family, sizeof(family));
+            const struct sockaddr_in *in =
+                (const struct sockaddr_in *)a->ifa_addr;
+            memcpy(record + 18, &in->sin_port, sizeof(in->sin_port));
+            memcpy(record + 20, &in->sin_addr, sizeof(in->sin_addr));
+            if (conf.buffer > UINT64_MAX - (uint32_t)used ||
+                guest_write(g, conf.buffer + (uint32_t)used,
+                            record, sizeof(record)) < 0) {
+                result = -LINUX_EFAULT;
+                break;
+            }
+        }
+        used += 40;
+    }
+    freeifaddrs(addresses);
+    if (result < 0) return result;
+    conf.length = used;
+    if (guest_write(g, arg, &conf, sizeof(conf)) < 0)
+        return -LINUX_EFAULT;
+    hl_trace(HL_TRACE_NET, "SIOCGIFCONF hfd=%d bytes=%d", host_fd, used);
+    return 0;
+}
+
+int64_t hl_net_ifreq(guest_t *g, int host_fd, uint64_t request, uint64_t arg) {
+    unsigned char record[40];
+    if (guest_read(g, arg, record, sizeof(record)) < 0)
+        return -LINUX_EFAULT;
+    record[15] = 0;
+    if (request == 0x8913) {
+        struct ifreq native = {0};
+        memcpy(native.ifr_name, record, IFNAMSIZ);
+        if (ioctl(host_fd, SIOCGIFFLAGS, &native) < 0)
+            return linux_errno();
+        /* Low ten IFF_* bits coincide. MULTICAST differs between kernels. */
+        uint16_t flags = (uint16_t)native.ifr_flags & 0x3ff;
+        if (native.ifr_flags & IFF_MULTICAST) flags |= 0x1000;
+        memcpy(record + 16, &flags, sizeof(flags));
+    } else if (request == 0x8927) {
+        struct ifaddrs *addresses;
+        if (getifaddrs(&addresses) < 0) return linux_errno();
+        int64_t result = -LINUX_ENODEV;
+        for (struct ifaddrs *a = addresses; a; a = a->ifa_next) {
+            if (!a->ifa_addr || a->ifa_addr->sa_family != AF_LINK ||
+                strcmp(a->ifa_name, (const char *)record)) continue;
+            const struct sockaddr_dl *link =
+                (const struct sockaddr_dl *)a->ifa_addr;
+            uint16_t hardware;
+            if (a->ifa_flags & IFF_LOOPBACK) hardware = 772; /* ARPHRD_LOOPBACK */
+            else if (link->sdl_type == IFT_ETHER && link->sdl_alen == 6)
+                hardware = 1; /* ARPHRD_ETHER */
+            else {
+                result = -LINUX_EOPNOTSUPP;
+                break;
+            }
+            memset(record + 16, 0, 16);
+            memcpy(record + 16, &hardware, sizeof(hardware));
+            if (hardware == 1)
+                memcpy(record + 18, LLADDR(link), 6);
+            result = 0;
+            break;
+        }
+        freeifaddrs(addresses);
+        if (result < 0) return result;
+    } else {
+        return -LINUX_ENOTTY;
+    }
+    if (guest_write(g, arg, record, sizeof(record)) < 0)
+        return -LINUX_EFAULT;
+    hl_trace(HL_TRACE_NET, "interface query request=0x%llx name=%s",
+             (unsigned long long)request, record);
+    return 0;
+}
+
+static void trace_network_result(int fd, const char *operation, int64_t result,
+                                  const struct sockaddr *address) {
+    if (!hl_trace_on(HL_TRACE_NET)) return;
+    int saved = errno;
+    char ip[INET6_ADDRSTRLEN];
+    unsigned port;
+    if (address->sa_family == AF_INET) {
+        const struct sockaddr_in *a = (const struct sockaddr_in *)address;
+        inet_ntop(AF_INET, &a->sin_addr, ip, sizeof(ip));
+        port = ntohs(a->sin_port);
+        if (a->sin_addr.s_addr == htonl(INADDR_LOOPBACK) &&
+            port >= 6000 && port < 6100) goto done;
+    } else if (address->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)address;
+        inet_ntop(AF_INET6, &a->sin6_addr, ip, sizeof(ip));
+        port = ntohs(a->sin6_port);
+    } else {
+        goto done;
+    }
+    hl_trace(HL_TRACE_NET, "%s hfd=%d peer=%s:%u result=%lld errno=%d",
+             operation, fd, ip, port, (long long)result,
+             result < 0 ? saved : 0);
+done:
+    errno = saved;
+}
+
+void hl_trace_socket_io(int host_fd, const char *operation, int64_t result) {
+    if (!hl_trace_on(HL_TRACE_NET) && !hl_trace_on(HL_TRACE_FD)) return;
+    int saved = errno;
+    struct sockaddr_storage peer;
+    socklen_t size = sizeof(peer);
+    if (getpeername(host_fd, (struct sockaddr *)&peer, &size) == 0) {
+        errno = saved;
+        if (peer.ss_family == AF_UNIX && hl_trace_on(HL_TRACE_FD)) {
+            int incoming = !strncmp(operation, "read", 4) ||
+                           !strncmp(operation, "recv", 4);
+            int outgoing = !strncmp(operation, "write", 5) ||
+                           !strncmp(operation, "send", 4);
+            if ((incoming || outgoing) && host_fd >= 0 && host_fd < FD_TABLE_SIZE) {
+                static _Thread_local unsigned int calls[2][FD_TABLE_SIZE];
+                unsigned int count = ++calls[incoming][host_fd];
+                if (count <= 8 || !(count & (count - 1)) ||
+                    (result < 0 && saved != EAGAIN && saved != EINTR))
+                    hl_trace(HL_TRACE_FD,
+                             "ipc %s hfd=%d result=%lld errno=%d calls=%u",
+                             operation, host_fd, (long long)result,
+                             result < 0 ? saved : 0, count);
+            }
+        } else {
+            trace_network_result(host_fd, operation, result,
+                                 (struct sockaddr *)&peer);
+        }
+    } else {
+        size = sizeof(peer);
+        if (getsockname(host_fd, (struct sockaddr *)&peer, &size) == 0 &&
+            (peer.ss_family == AF_INET || peer.ss_family == AF_INET6))
+            hl_trace(HL_TRACE_NET,
+                     "%s hfd=%d peer=unconnected result=%lld errno=%d",
+                     operation, host_fd, (long long)result,
+                     result < 0 ? saved : 0);
+    }
+    errno = saved;
+}
+
+static void trace_http_status(int host_fd, const void *buffer, size_t size) {
+    if (!hl_trace_on(HL_TRACE_NET) || size < 12) return;
+    const unsigned char *p = buffer;
+    if (memcmp(p, "HTTP/1.", 7) || (p[7] != '0' && p[7] != '1') ||
+        p[8] != ' ' || p[9] < '1' || p[9] > '5' ||
+        p[10] < '0' || p[10] > '9' || p[11] < '0' || p[11] > '9')
+        return;
+    char operation[40];
+    snprintf(operation, sizeof(operation), "HTTP status=%u",
+             (p[9] - '0') * 100 + (p[10] - '0') * 10 + p[11] - '0');
+    hl_trace_socket_io(host_fd, operation, 0);
+}
+
+static void trace_dns_question(int host_fd, const struct sockaddr *destination,
+                                 const void *buffer, size_t size) {
+    if (!hl_trace_on(HL_TRACE_NET) || size < 12 || size > 65535) return;
+    int saved = errno;
+    struct sockaddr_storage peer;
+    if (!destination) {
+        socklen_t length = sizeof(peer);
+        if (getpeername(host_fd, (struct sockaddr *)&peer, &length) < 0) goto done;
+        destination = (struct sockaddr *)&peer;
+    }
+    if (destination->sa_family == AF_INET) {
+        if (((const struct sockaddr_in *)destination)->sin_port != htons(53)) goto done;
+    } else if (destination->sa_family == AF_INET6) {
+        if (((const struct sockaddr_in6 *)destination)->sin6_port != htons(53)) goto done;
+    } else goto done;
+    ns_msg message;
+    ns_rr question;
+    if (ns_initparse(buffer, (int)size, &message) == 0 &&
+        !ns_msg_getflag(message, ns_f_qr) && ns_msg_count(message, ns_s_qd) == 1 &&
+        ns_parserr(&message, ns_s_qd, 0, &question) == 0)
+        hl_trace(HL_TRACE_NET, "DNS question=%s type=%u", ns_rr_name(question),
+                 (unsigned int)ns_rr_type(question));
+done:
+    errno = saved;
+}
+
+static int is_seqpacket(int fd) {
+    return fd >= 0 && fd < FD_TABLE_SIZE &&
+           fd_table[fd].type == FD_SEQPACKET;
+}
+
+static int is_netlink(int fd) {
+    return fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type == FD_NETLINK;
+}
+
+static void seqpacket_state_destroy(hl_open_file_t *of) {
+    hl_seqpacket_state_close(of->state);
+    free(of->state);
+}
+
+static const hl_fd_ops_t seqpacket_state_ops = {
+    .destroy = seqpacket_state_destroy,
+};
+
+int hl_seqpacket_attach_state(int guest_fd, int state_fd) {
+    hl_seqpacket_state_t *state = malloc(sizeof(*state));
+    if (!state) {
+        if (state_fd >= 0) close(state_fd);
+        return -1;
+    }
+    if (hl_seqpacket_state_open(state, state_fd) < 0) {
+        free(state);
+        return -1;
+    }
+    hl_open_file_t *of = hl_open_file_create(FD_SEQPACKET, &seqpacket_state_ops,
+                                             0, state);
+    if (!of) {
+        hl_seqpacket_state_close(state);
+        free(state);
+        return -1;
+    }
+    hl_descriptor_t *d = hl_descriptor_create(of, fd_to_host(guest_fd),
+        fd_table[guest_fd].linux_flags & LINUX_O_CLOEXEC, FD_SEQPACKET, NULL);
+    if (!d) {
+        hl_open_file_release(of);
+        return -1;
+    }
+    pthread_mutex_lock(&fd_lock);
+    fd_table[guest_fd].of = of;
+    fd_table[guest_fd].desc = d;
+    pthread_mutex_unlock(&fd_lock);
+    return 0;
+}
+
+int hl_seqpacket_export_state(int guest_fd) {
+    hl_fd_ref_t ref;
+    if (hl_fd_get(guest_fd, &ref) < 0) return -1;
+    int fd = -1;
+    if (ref.of && ref.of->kind == FD_SEQPACKET)
+        fd = dup(((hl_seqpacket_state_t *)ref.of->state)->fd);
+    hl_fd_put(&ref);
+    return fd;
+}
+
+static ssize_t socket_sendmsg(int fd, int host_fd,
+                              const struct msghdr *msg, int flags) {
+    return is_seqpacket(fd) ? hl_seqpacket_sendmsg(host_fd, msg, flags)
+                            : sendmsg(host_fd, msg, flags);
+}
+
+static ssize_t socket_recvmsg_state(int fd, int host_fd,
+                                    struct msghdr *msg, int flags,
+                                    int *state_fds) {
+    if (!is_seqpacket(fd)) return recvmsg(host_fd, msg, flags);
+    hl_fd_ref_t ref;
+    if (hl_fd_get(fd, &ref) < 0) { errno = EBADF; return -1; }
+    int passcred = ref.of && hl_seqpacket_passcred(ref.of->state);
+    hl_fd_put(&ref);
+    void *control = msg->msg_control;
+    socklen_t capacity = msg->msg_controllen;
+    socklen_t prefix = passcred && control &&
+        capacity >= CMSG_SPACE(sizeof(hl_seqpacket_cred_t))
+        ? CMSG_SPACE(sizeof(hl_seqpacket_cred_t)) : 0;
+    if (prefix) {
+        msg->msg_control = (char *)control + prefix;
+        msg->msg_controllen -= prefix;
+    }
+    hl_seqpacket_cred_t credentials;
+    ssize_t n = hl_seqpacket_recvmsg_state(host_fd, msg, flags, &credentials,
+                                           state_fds);
+    msg->msg_control = control;
+    if (n >= 0 && msg->msg_flags) {
+        if (prefix) {
+            struct cmsghdr *c = (struct cmsghdr *)control;
+            c->cmsg_level = SOL_SOCKET;
+            c->cmsg_type = 2; /* internal Linux SCM_CREDENTIALS */
+            c->cmsg_len = CMSG_LEN(sizeof(credentials));
+            memcpy(CMSG_DATA(c), &credentials, sizeof(credentials));
+            msg->msg_controllen += prefix;
+        } else if (passcred) {
+            msg->msg_flags |= MSG_CTRUNC;
+        }
+    }
+    return n;
+}
+
+static ssize_t socket_recvmsg(int fd, int host_fd,
+                              struct msghdr *msg, int flags) {
+    return socket_recvmsg_state(fd, host_fd, msg, flags, NULL);
+}
+
+static void close_seqpacket_states(int *fds) {
+    for (int i = 0; i < HL_SEQPACKET_MAX_FDS; i++)
+        if (fds[i] >= 0) close(fds[i]);
+}
 
 /* ---------- Address family translation ---------- */
 
@@ -491,6 +821,7 @@ static int64_t msg_build_host_iov(guest_t *g, const linux_msghdr_t *lmsg,
 
 int64_t sys_socket(guest_t *g, int domain, int type, int protocol) {
     (void)g;
+    if (domain == 16) return hl_netlink_socket(type, protocol);
 
     int mac_domain = translate_af_to_mac(domain);
     int real_type = extract_sock_type(type);
@@ -568,8 +899,12 @@ int64_t sys_socketpair(guest_t *g, int domain, int type, int protocol,
     int nonblock = extract_sock_nonblock(type);
     int cloexec = extract_sock_cloexec(type);
 
+    int seqpacket = mac_domain == AF_UNIX &&
+                    real_type == LINUX_SOCK_SEQPACKET;
+    if (seqpacket && protocol != 0) return -LINUX_EPROTONOSUPPORT;
     int fds[2];
-    if (socketpair(mac_domain, real_type, protocol, fds) < 0)
+    if ((seqpacket ? hl_seqpacket_pair(fds)
+                   : socketpair(mac_domain, real_type, protocol, fds)) < 0)
         return linux_errno();
 
     /* Apply flags */
@@ -583,12 +918,13 @@ int64_t sys_socketpair(guest_t *g, int domain, int type, int protocol,
         setsockopt(fds[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
     }
 
-    int gfd0 = fd_alloc(FD_SOCKET, fds[0]);
+    int kind = seqpacket ? FD_SEQPACKET : FD_SOCKET;
+    int gfd0 = fd_alloc(kind, fds[0]);
     if (gfd0 < 0) {
         close(fds[0]); close(fds[1]);
         return -LINUX_EMFILE;
     }
-    int gfd1 = fd_alloc(FD_SOCKET, fds[1]);
+    int gfd1 = fd_alloc(kind, fds[1]);
     if (gfd1 < 0) {
         fd_mark_closed(gfd0); close(fds[0]); close(fds[1]);
         return -LINUX_EMFILE;
@@ -597,18 +933,27 @@ int64_t sys_socketpair(guest_t *g, int domain, int type, int protocol,
     int linux_flags = cloexec ? LINUX_O_CLOEXEC : 0;
     fd_table[gfd0].linux_flags = linux_flags;
     fd_table[gfd1].linux_flags = linux_flags;
+    if (seqpacket && (hl_seqpacket_attach_state(gfd0, -1) < 0 ||
+                     hl_seqpacket_attach_state(gfd1, -1) < 0)) {
+        sys_close(gfd0);
+        sys_close(gfd1);
+        return -LINUX_ENOMEM;
+    }
 
     int32_t guest_fds[2] = { gfd0, gfd1 };
     if (guest_write(g, sv_gva, guest_fds, 8) < 0) {
-        fd_mark_closed(gfd0); close(fds[0]);
-        fd_mark_closed(gfd1); close(fds[1]);
+        sys_close(gfd0);
+        sys_close(gfd1);
         return -LINUX_EFAULT;
     }
 
+    hl_trace(HL_TRACE_FD, "socketpair type=%d gfds=%d,%d hfds=%d,%d",
+             real_type, gfd0, gfd1, fds[0], fds[1]);
     return 0;
 }
 
 int64_t sys_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
+    if (is_netlink(fd)) return hl_netlink_bind(g, fd, addr_gva, addrlen);
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
 
@@ -745,6 +1090,7 @@ int64_t sys_accept4(guest_t *g, int fd, uint64_t addr_gva,
 }
 
 int64_t sys_connect(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
+    if (is_netlink(fd)) return hl_netlink_connect(g, fd, addr_gva, addrlen);
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
 
@@ -792,7 +1138,15 @@ int64_t sys_connect(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
         }
     }
 
-    if (connect(host_fd, (struct sockaddr *)&mac_sa, (socklen_t)mac_len) < 0)
+    int connected = connect(host_fd, (struct sockaddr *)&mac_sa,
+                             (socklen_t)mac_len);
+    int connect_errno = errno;
+    char operation[40];
+    snprintf(operation, sizeof(operation), "connect gfd=%d", fd);
+    errno = connect_errno;
+    trace_network_result(host_fd, operation, connected,
+                         (struct sockaddr *)&mac_sa);
+    if (connected < 0)
         return linux_errno();
 connect_ok:
 
@@ -829,6 +1183,7 @@ connect_ok:
 
 int64_t sys_getsockname(guest_t *g, int fd, uint64_t addr_gva,
                         uint64_t addrlen_gva) {
+    if (is_netlink(fd)) return hl_netlink_name(g, fd, addr_gva, addrlen_gva, 0);
 
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
@@ -838,6 +1193,11 @@ int64_t sys_getsockname(guest_t *g, int fd, uint64_t addr_gva,
 
     if (getsockname(host_fd, (struct sockaddr *)&mac_sa, &mac_len) < 0)
         return linux_errno();
+    if (is_seqpacket(fd)) {
+        memset(&mac_sa, 0, sizeof(mac_sa));
+        ((struct sockaddr *)&mac_sa)->sa_family = AF_UNIX;
+        mac_len = 2;
+    }
 
     uint32_t guest_addrlen;
     if (guest_read(g, addrlen_gva, &guest_addrlen, 4) < 0)
@@ -863,6 +1223,7 @@ int64_t sys_getsockname(guest_t *g, int fd, uint64_t addr_gva,
 
 int64_t sys_getpeername(guest_t *g, int fd, uint64_t addr_gva,
                         uint64_t addrlen_gva) {
+    if (is_netlink(fd)) return hl_netlink_name(g, fd, addr_gva, addrlen_gva, 1);
 
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
@@ -872,6 +1233,11 @@ int64_t sys_getpeername(guest_t *g, int fd, uint64_t addr_gva,
 
     if (getpeername(host_fd, (struct sockaddr *)&mac_sa, &mac_len) < 0)
         return linux_errno();
+    if (is_seqpacket(fd)) {
+        memset(&mac_sa, 0, sizeof(mac_sa));
+        ((struct sockaddr *)&mac_sa)->sa_family = AF_UNIX;
+        mac_len = 2;
+    }
 
     uint32_t guest_addrlen;
     if (guest_read(g, addrlen_gva, &guest_addrlen, 4) < 0)
@@ -897,6 +1263,8 @@ int64_t sys_getpeername(guest_t *g, int fd, uint64_t addr_gva,
 
 int64_t sys_sendto(guest_t *g, int fd, uint64_t buf_gva, uint64_t len,
                    int linux_flags, uint64_t dest_gva, uint32_t addrlen) {
+    if (is_netlink(fd)) return hl_netlink_sendto(g, fd, buf_gva, len,
+                                                  linux_flags, dest_gva, addrlen);
 
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
@@ -910,6 +1278,18 @@ int64_t sys_sendto(guest_t *g, int fd, uint64_t buf_gva, uint64_t len,
     /* MSG_NOSIGNAL (0x4000): suppress SIGPIPE on EPIPE.
      * macOS has no MSG_NOSIGNAL; we handle it by not queuing SIGPIPE. */
     int suppress_sigpipe = (linux_flags & 0x4000);
+
+    if (is_seqpacket(fd)) {
+        struct iovec iov = { buf, (size_t)len };
+        struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+        ssize_t ret = hl_seqpacket_sendmsg(host_fd, &msg, mac_flags);
+        if (ret < 0) {
+            if (errno == EPIPE && !suppress_sigpipe)
+                signal_queue(LINUX_SIGPIPE);
+            return linux_errno();
+        }
+        return ret;
+    }
 
     if (dest_gva && addrlen > 0) {
         uint8_t linux_sa[128];
@@ -950,6 +1330,10 @@ int64_t sys_sendto(guest_t *g, int fd, uint64_t buf_gva, uint64_t len,
 
         ssize_t ret = sendto(host_fd, buf, len, mac_flags,
                               (struct sockaddr *)&mac_sa, (socklen_t)mac_len);
+        if (ret >= 0) trace_dns_question(host_fd, (struct sockaddr *)&mac_sa,
+                                          buf, (size_t)ret);
+        trace_network_result(host_fd, "sendto", ret,
+                             (struct sockaddr *)&mac_sa);
         if (ret < 0) {
             if (errno == EPIPE && !suppress_sigpipe)
                 signal_queue(LINUX_SIGPIPE);
@@ -958,6 +1342,8 @@ int64_t sys_sendto(guest_t *g, int fd, uint64_t buf_gva, uint64_t len,
         return ret;
     } else {
         ssize_t ret = send(host_fd, buf, len, mac_flags);
+        if (ret >= 0) trace_dns_question(host_fd, NULL, buf, (size_t)ret);
+        hl_trace_socket_io(host_fd, "send", ret);
         if (ret < 0) {
             if (errno == EPIPE && !suppress_sigpipe)
                 signal_queue(LINUX_SIGPIPE);
@@ -969,6 +1355,8 @@ int64_t sys_sendto(guest_t *g, int fd, uint64_t buf_gva, uint64_t len,
 
 int64_t sys_recvfrom(guest_t *g, int fd, uint64_t buf_gva, uint64_t len,
                      int flags, uint64_t src_gva, uint64_t addrlen_gva) {
+    if (is_netlink(fd)) return hl_netlink_recvfrom(g, fd, buf_gva, len,
+                                                    flags, src_gva, addrlen_gva);
 
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
@@ -984,13 +1372,22 @@ int64_t sys_recvfrom(guest_t *g, int fd, uint64_t buf_gva, uint64_t len,
     socklen_t mac_len = sizeof(mac_sa);
 
     ssize_t ret;
-    if (src_gva && addrlen_gva) {
+    if (is_seqpacket(fd)) {
+        struct iovec iov = { buf, (size_t)len };
+        struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+        ret = hl_seqpacket_recvmsg(host_fd, &msg, mac_flags);
+        memset(&mac_sa, 0, sizeof(mac_sa));
+        ((struct sockaddr *)&mac_sa)->sa_family = AF_UNIX;
+        mac_len = 2;
+    } else if (src_gva && addrlen_gva) {
         ret = recvfrom(host_fd, buf, len, mac_flags,
                        (struct sockaddr *)&mac_sa, &mac_len);
     } else {
         ret = recv(host_fd, buf, len, mac_flags);
     }
+    hl_trace_socket_io(host_fd, "recv", ret);
     if (ret < 0) return linux_errno();
+    trace_http_status(host_fd, buf, (size_t)ret < len ? (size_t)ret : len);
 
     /* Write back source address if requested */
     if (src_gva && addrlen_gva && ret >= 0) {
@@ -1019,10 +1416,26 @@ int64_t sys_recvfrom(guest_t *g, int fd, uint64_t buf_gva, uint64_t len,
 
 int64_t sys_setsockopt(guest_t *g, int fd, int level, int optname,
                        uint64_t optval_gva, uint32_t optlen) {
+    if (is_netlink(fd) && level != LINUX_SOL_SOCKET)
+        return -LINUX_ENOPROTOOPT;
     /* Synthetic X PV channel: accept common Xlib socket opts as no-ops. */
 
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
+
+    if (level == LINUX_SOL_SOCKET && optname == LINUX_SO_PASSCRED &&
+        is_seqpacket(fd)) {
+        if (optlen < sizeof(int)) return -LINUX_EINVAL;
+        int enabled;
+        if (guest_read(g, optval_gva, &enabled, sizeof(enabled)) < 0)
+            return -LINUX_EFAULT;
+        hl_fd_ref_t ref;
+        if (hl_fd_get(fd, &ref) < 0) return -LINUX_EBADF;
+        if (!ref.of) { hl_fd_put(&ref); return -LINUX_EIO; }
+        hl_seqpacket_set_passcred(ref.of->state, enabled);
+        hl_fd_put(&ref);
+        return 0;
+    }
 
     int mac_level = level;
     int mac_optname = optname;
@@ -1060,8 +1473,21 @@ int64_t sys_setsockopt(guest_t *g, int fd, int level, int optname,
     if (optlen > 0 && guest_read(g, optval_gva, optval, optlen) < 0)
         return -LINUX_EFAULT;
 
-    if (setsockopt(host_fd, mac_level, mac_optname, optval,
-                   (socklen_t)optlen) < 0) {
+    int result = setsockopt(host_fd, mac_level, mac_optname, optval,
+                           (socklen_t)optlen);
+    int option_errno = errno;
+    if (hl_trace_on(HL_TRACE_NET)) {
+        int value = 0;
+        if (optlen == sizeof(value)) memcpy(&value, optval, sizeof(value));
+        char operation[128];
+        snprintf(operation, sizeof(operation),
+                 "setsockopt gfd=%d level=%d opt=%d len=%u value=%d",
+                 fd, level, optname, optlen, value);
+        errno = option_errno;
+        hl_trace_socket_io(host_fd, operation, result);
+    }
+    errno = option_errno;
+    if (result < 0) {
         if (hl_verbose)
             fprintf(stderr, "hl: setsockopt(fd=%d, level=%d/%d, opt=%d/%d, len=%u): %s\n",
                     fd, level, mac_level, optname, mac_optname, optlen, strerror(errno));
@@ -1072,9 +1498,58 @@ int64_t sys_setsockopt(guest_t *g, int fd, int level, int optname,
 
 int64_t sys_getsockopt(guest_t *g, int fd, int level, int optname,
                        uint64_t optval_gva, uint64_t optlen_gva) {
+    if (is_netlink(fd) && (level != LINUX_SOL_SOCKET || optname == 3 ||
+                          optname == 4 || optname == 38 || optname == 39))
+        return hl_netlink_getopt(g, fd, level, optname, optval_gva, optlen_gva);
 
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
+
+    if (level == LINUX_SOL_SOCKET && optname == LINUX_SO_PEERCRED &&
+        !is_seqpacket(fd)) {
+        uid_t uid;
+        gid_t gid;
+        if (getpeereid(host_fd, &uid, &gid) < 0) return linux_errno();
+        pid_t pid;
+        socklen_t pid_len = sizeof(pid);
+        if (getsockopt(host_fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pid_len) < 0)
+            return linux_errno();
+        hl_seqpacket_cred_t peer = {
+            .pid = proc_peer_pid(pid),
+            .uid = host_uid_to_linux(uid),
+            .gid = host_gid_to_linux(gid),
+        };
+        uint32_t size;
+        if (guest_read(g, optlen_gva, &size, sizeof(size)) < 0)
+            return -LINUX_EFAULT;
+        if (size > sizeof(peer)) size = sizeof(peer);
+        if (guest_write(g, optval_gva, &peer, size) < 0 ||
+            guest_write(g, optlen_gva, &size, sizeof(size)) < 0)
+            return -LINUX_EFAULT;
+        return 0;
+    }
+
+    if (level == LINUX_SOL_SOCKET && is_seqpacket(fd) &&
+        (optname == LINUX_SO_PASSCRED || optname == LINUX_SO_PEERCRED)) {
+        uint32_t size;
+        if (guest_read(g, optlen_gva, &size, sizeof(size)) < 0)
+            return -LINUX_EFAULT;
+        hl_fd_ref_t ref;
+        if (hl_fd_get(fd, &ref) < 0) return -LINUX_EBADF;
+        if (!ref.of) { hl_fd_put(&ref); return -LINUX_EIO; }
+        int enabled = hl_seqpacket_passcred(ref.of->state);
+        hl_seqpacket_cred_t peer = hl_seqpacket_peercred(ref.of->state);
+        hl_fd_put(&ref);
+        uint32_t actual = optname == LINUX_SO_PASSCRED ? sizeof(enabled)
+                                                       : sizeof(peer);
+        if (size > actual) size = actual;
+        const void *value = optname == LINUX_SO_PASSCRED ? (void *)&enabled
+                                                         : (void *)&peer;
+        if (guest_write(g, optval_gva, value, size) < 0 ||
+            guest_write(g, optlen_gva, &size, sizeof(size)) < 0)
+            return -LINUX_EFAULT;
+        return 0;
+    }
 
     int mac_level = level;
     int mac_optname = optname;
@@ -1135,16 +1610,35 @@ int64_t sys_getsockopt(guest_t *g, int fd, int level, int optname,
         && mac_optlen >= (socklen_t)sizeof(int)) {
         int *type_val = (int *)optval;
         *type_val &= 0xF;  /* Keep only the base socket type */
+        if (is_seqpacket(fd)) *type_val = LINUX_SOCK_SEQPACKET;
     }
 
     /* SO_ERROR: macOS returns a macOS errno value; translate to Linux. */
     if (level == LINUX_SOL_SOCKET && optname == LINUX_SO_ERROR
         && mac_optlen >= (socklen_t)sizeof(int)) {
         int *err_val = (int *)optval;
+        int saved = errno;
+        errno = *err_val;
+        hl_trace_socket_io(host_fd, "SO_ERROR", *err_val ? -1 : 0);
+        if (*err_val == EBADF && hl_trace_on(HL_TRACE_NET)) {
+            /* A successful SO_ERROR read can return EBADF on a live fd
+             * after sodefunct(). Only query this diagnostic when tracing.
+             * XNU bsd/sys/socket_private.h, unavailable is distinct from 0. */
+            enum { DARWIN_SO_ISDEFUNCT = 0x1101 };
+            int flag = 0;
+            socklen_t len = sizeof(flag);
+            int valid = fcntl(host_fd, F_GETFD) >= 0;
+            int defunct = getsockopt(host_fd, SOL_SOCKET, DARWIN_SO_ISDEFUNCT,
+                                     &flag, &len) == 0 && len == sizeof(flag)
+                              ? (flag != 0) : -1;
+            hl_trace(HL_TRACE_NET, "socket_status gfd=%d hfd=%d valid=%d defunct=%d",
+                     fd, host_fd, valid, defunct);
+        }
         if (*err_val != 0) {
             errno = *err_val;
             *err_val = (int)(-linux_errno());
         }
+        errno = saved;
     }
 
     /* Write option value, truncating to guest buffer size if needed.
@@ -1173,6 +1667,7 @@ int64_t sys_shutdown(int fd, int how) {
 }
 
 int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
+    if (is_netlink(fd)) return hl_netlink_sendmsg(g, fd, msg_gva, linux_flags);
 
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
@@ -1197,7 +1692,10 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
         if (err < 0) return err;
 
         ssize_t ret;
-        if (iovlen == 1 && host_iov[0].iov_len > 0) {
+        if (is_seqpacket(fd)) {
+            struct msghdr msg = { .msg_iov = host_iov, .msg_iovlen = iovlen };
+            ret = hl_seqpacket_sendmsg(host_fd, &msg, mac_flags);
+        } else if (iovlen == 1 && host_iov[0].iov_len > 0) {
             /* Prefer send() so MSG_DONTWAIT is honored on blocking sockets. */
             ret = send(host_fd, host_iov[0].iov_base, host_iov[0].iov_len,
                        mac_flags);
@@ -1210,6 +1708,7 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
             };
             ret = sendmsg(host_fd, &msg, mac_flags);
         }
+        hl_trace_socket_io(host_fd, "sendmsg", ret);
         if (ret < 0) {
             if (errno == EPIPE && !suppress_sigpipe)
                 signal_queue(LINUX_SIGPIPE);
@@ -1264,6 +1763,9 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
     uint8_t mac_ctrl[256];     /* macOS-format control for host sendmsg */
     uint8_t *ctrl_ptr = NULL;
     socklen_t ctrl_len = 0;
+    int state_fds[HL_SEQPACKET_MAX_FDS];
+    for (int i = 0; i < HL_SEQPACKET_MAX_FDS; i++) state_fds[i] = -1;
+    size_t rights_index = 0;
 
     if (lmsg.msg_control && lmsg.msg_controllen > 0 &&
         lmsg.msg_controllen <= sizeof(linux_ctrl)) {
@@ -1291,6 +1793,28 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
             if (lcmsg_len > lctl_len - lpos) break;
             size_t ldata_len = (size_t)(lcmsg_len - 16);
 
+            if (lcmsg_level == LINUX_SOL_SOCKET && lcmsg_type == 2) {
+                hl_seqpacket_cred_t credentials;
+                if (ldata_len != sizeof(credentials)) {
+                    close_seqpacket_states(state_fds);
+                    return -LINUX_EINVAL;
+                }
+                memcpy(&credentials, linux_ctrl + lpos + 16,
+                       sizeof(credentials));
+                if (credentials.pid != proc_get_pid() ||
+                    credentials.uid != 1000 || credentials.gid != 1000) {
+                    close_seqpacket_states(state_fds);
+                    return -LINUX_EPERM;
+                }
+                if (!is_seqpacket(fd)) {
+                    close_seqpacket_states(state_fds);
+                    return -LINUX_EOPNOTSUPP;
+                }
+                /* The record header already carries these verified values. */
+                lpos += (size_t)((lcmsg_len + 7) & ~7ULL);
+                continue;
+            }
+
             /* Translate SOL_SOCKET (Linux=1 → macOS=0xFFFF) */
             int mac_level = (lcmsg_level == 1) ? SOL_SOCKET : lcmsg_level;
             int mac_type = lcmsg_type;
@@ -1314,12 +1838,40 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
             if (mac_level == SOL_SOCKET && mac_type == SCM_RIGHTS) {
                 int *fds = (int *)CMSG_DATA(cmsg);
                 size_t nfds = ldata_len / sizeof(int);
+                if (ldata_len % sizeof(int) ||
+                    nfds > HL_SEQPACKET_MAX_FDS - rights_index) {
+                    close_seqpacket_states(state_fds);
+                    return -LINUX_EINVAL;
+                }
                 for (size_t i = 0; i < nfds; i++) {
-                    if (fd_to_host(fds[i]) < 0) return -LINUX_EBADF;
+                    if (is_netlink(fds[i])) {
+                        close_seqpacket_states(state_fds);
+                        return -LINUX_EOPNOTSUPP;
+                    }
+                    if (fd_to_host(fds[i]) < 0) {
+                        close_seqpacket_states(state_fds);
+                        return -LINUX_EBADF;
+                    }
+                    if (is_seqpacket(fds[i])) {
+                        if (!is_seqpacket(fd)) {
+                            close_seqpacket_states(state_fds);
+                            return -LINUX_EOPNOTSUPP;
+                        }
+                        int state = hl_seqpacket_export_state(fds[i]);
+                        if (state < 0) {
+                            close_seqpacket_states(state_fds);
+                            return -LINUX_ENOMEM;
+                        }
+                        state_fds[rights_index + i] = state;
+                    } else if (is_seqpacket(fd)) {
+                        state_fds[rights_index + i] =
+                            hl_file_mmap_export_fd(fds[i]);
+                    }
                 }
                 for (size_t i = 0; i < nfds; i++) {
                     fds[i] = fd_to_host(fds[i]);
                 }
+                rights_index += nfds;
             }
 
             mpos += CMSG_SPACE(ldata_len);
@@ -1344,7 +1896,10 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
         socklen_t rel_len = 0;
         int cc = unix_confine_begin(unix_dest_path, 1 /*leaf optional*/,
                                     &rel_un, &rel_len, &cf);
-        if (cc < 0) return cc;             /* refuse (nothing to clean up yet) */
+        if (cc < 0) {
+            close_seqpacket_states(state_fds);
+            return cc;
+        }
         if (cc == 1) {
             dest_sa = (struct sockaddr *)&rel_un;
             dest_len = rel_len;
@@ -1361,8 +1916,12 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
         .msg_flags = 0,
     };
 
-    ssize_t ret = sendmsg(host_fd, &msg, mac_flags);
+    ssize_t ret = is_seqpacket(fd)
+        ? hl_seqpacket_sendmsg_state(host_fd, &msg, mac_flags, state_fds)
+        : socket_sendmsg(fd, host_fd, &msg, mac_flags);
+    hl_trace_socket_io(host_fd, "sendmsg", ret);
     int send_errno = errno;
+    close_seqpacket_states(state_fds);
     unix_confine_end(&cf);
     if (ret < 0) {
         errno = send_errno;
@@ -1374,6 +1933,7 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
 }
 
 int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+    if (is_netlink(fd)) return hl_netlink_recvmsg(g, fd, msg_gva, flags);
 
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
@@ -1406,7 +1966,8 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
             .msg_iov = host_iov,
             .msg_iovlen = iovlen,
         };
-        ssize_t ret = recvmsg(host_fd, &msg, mac_flags);
+        ssize_t ret = socket_recvmsg(fd, host_fd, &msg, mac_flags);
+        hl_trace_socket_io(host_fd, "recvmsg", ret);
         if (ret < 0) return linux_errno();
 
         /* Guest CMSG_FIRSTHDR must see controllen=0; msg_flags translated. */
@@ -1455,7 +2016,10 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
         .msg_flags = 0,
     };
 
-    ssize_t ret = recvmsg(host_fd, &msg, mac_flags);
+    int state_fds[HL_SEQPACKET_MAX_FDS];
+    for (int i = 0; i < HL_SEQPACKET_MAX_FDS; i++) state_fds[i] = -1;
+    ssize_t ret = socket_recvmsg_state(fd, host_fd, &msg, mac_flags, state_fds);
+    hl_trace_socket_io(host_fd, "recvmsg", ret);
     if (ret < 0) return linux_errno();
 
     /* Write back source address to guest */
@@ -1469,13 +2033,13 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
                 uint32_t write_len = (uint32_t)out_len;
                 if (write_len > lmsg.msg_namelen) write_len = lmsg.msg_namelen;
                 if (guest_write(g, lmsg.msg_name, linux_sa, write_len) < 0)
-                    return -LINUX_EFAULT;
+                    goto address_fault;
             }
         }
         /* Always write back msg_namelen (even if 0, e.g. SOCK_STREAM) */
         uint32_t nl = (uint32_t)msg.msg_namelen;
         if (guest_write(g, msg_gva + 8, &nl, 4) < 0)
-            return -LINUX_EFAULT;
+            goto address_fault;
     }
 
     /* Translate received macOS cmsghdr chain → Linux format.
@@ -1488,6 +2052,7 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
     if (ctrl_alloc > 0 && msg.msg_controllen > 0 && lmsg.msg_control) {
         uint8_t linux_ctrl[512];
         size_t lpos = 0;
+        size_t rights_index = 0;
 
         struct cmsghdr *cmsg;
         for (cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL;
@@ -1514,9 +2079,10 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
                     size_t rawn = data_len / sizeof(int);
                     for (size_t i = 0; i < rawn; i++)
                         if (rawfds[i] >= 0) close(rawfds[i]);
+                    rights_index += rawn;
                 }
                 lmsg.msg_flags |= LINUX_MSG_CTRUNC;
-                break;
+                continue;
             }
 
             /* Translate SOL_SOCKET (macOS=0xFFFF → Linux=1) */
@@ -1541,6 +2107,7 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
                 size_t rawn = data_len / sizeof(int);
                 for (size_t i = 0; i < rawn; i++)
                     if (rawfds[i] >= 0) close(rawfds[i]);
+                rights_index += rawn;
                 lmsg.msg_flags |= LINUX_MSG_CTRUNC;
                 continue;
             }
@@ -1551,15 +2118,40 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
                 size_t nfds = data_len / sizeof(int);
                 for (size_t i = 0; i < nfds; i++) {
                     int host_recv_fd = fds[i];
-                    int gfd = fd_alloc(FD_REGULAR, fds[i]);
+                    int kind = hl_seqpacket_is_fd(fds[i])
+                               ? FD_SEQPACKET : FD_REGULAR;
+                    int gfd = fd_alloc(kind, fds[i]);
                     if (gfd < 0) {
                         close(fds[i]);
                         fds[i] = -1;
                     } else {
+                        if (kind == FD_SEQPACKET) {
+                            int state = state_fds[rights_index + i];
+                            state_fds[rights_index + i] = -1;
+                            if (state < 0 ||
+                                hl_seqpacket_attach_state(gfd, state) < 0) {
+                                sys_close(gfd);
+                                fds[i] = -1;
+                                lmsg.msg_flags |= LINUX_MSG_CTRUNC;
+                                continue;
+                            }
+                        } else if (state_fds[rights_index + i] >= 0) {
+                            int backing = state_fds[rights_index + i];
+                            state_fds[rights_index + i] = -1;
+                            if (hl_file_mmap_attach_fd(gfd, backing) < 0) {
+                                sys_close(gfd);
+                                fds[i] = -1;
+                                lmsg.msg_flags |= LINUX_MSG_CTRUNC;
+                                continue;
+                            }
+                        }
                         fds[i] = gfd;
                         /* MSG_CMSG_CLOEXEC (0x40000000): set CLOEXEC on received fds */
                         if (flags & 0x40000000)
                             fd_table[gfd].linux_flags |= LINUX_O_CLOEXEC;
+                        if ((flags & 0x40000000) && fd_table[gfd].desc)
+                            atomic_fetch_or(&fd_table[gfd].desc->fd_flags,
+                                            LINUX_O_CLOEXEC);
                         /* Log SCM_RIGHTS fd reception for rosettad debugging */
                         if (g->verbose && rosettad_is_socket(fd_to_host(fd))) {
                             fprintf(stderr, "hl: rosettad: recvmsg SCM_RIGHTS "
@@ -1568,6 +2160,7 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
                         }
                     }
                 }
+                rights_index += nfds;
                 data_src = data_copy;
             }
 
@@ -1581,6 +2174,7 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
             lpos += lcmsg_space;
         }
 
+        close_seqpacket_states(state_fds);
         if (lpos > 0) {
             if (guest_write(g, lmsg.msg_control, linux_ctrl, lpos) < 0)
                 return -LINUX_EFAULT;
@@ -1593,6 +2187,7 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
                 return -LINUX_EFAULT;
         }
     } else {
+        close_seqpacket_states(state_fds);
         /* No control messages — write controllen=0 to prevent guest from
          * reading uninitialized cmsg buffer via CMSG_FIRSTHDR. */
         uint64_t zero64 = 0;
@@ -1610,6 +2205,19 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
         return -LINUX_EFAULT;
 
     return ret;
+
+address_fault:
+    /* recvmsg already installed native rights; none have reached the guest. */
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c;
+         c = CMSG_NXTHDR(&msg, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
+            c->cmsg_len < CMSG_LEN(0)) continue;
+        size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        int *rights = (int *)CMSG_DATA(c);
+        for (size_t i = 0; i < n; i++) close(rights[i]);
+    }
+    close_seqpacket_states(state_fds);
+    return -LINUX_EFAULT;
 }
 
 /* ---------- sendmmsg / recvmmsg ---------- */

@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* syscall_io.c — Core I/O syscall handlers for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -23,6 +24,8 @@
 #include "fd_digest.h"
 #include "aot_format.h"
 #include "trace.h"
+#include "seqpacket.h"
+#include "syscall_net.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -290,18 +293,24 @@ int64_t sys_write(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
     if (host_fd < 0) return -LINUX_EBADF;
 
     /* Linux: write(fd, NULL, 0) returns 0, not EFAULT */
-    if (count == 0) return 0;
+    int seqpacket = fd_table[fd].type == FD_SEQPACKET;
+    if (count == 0 && !seqpacket) return 0;
 
     /* Resolve buffer and cap count to available contiguous guest bytes.
      * guest_ptr_avail returns the host pointer and remaining bytes in
      * the current region — prevents host write() from reading past
      * the guest buffer boundary. */
     uint64_t avail = 0;
-    void *buf = guest_ptr_avail(g, buf_gva, &avail);
-    if (!buf) return -LINUX_EFAULT;
+    void *buf = count ? guest_ptr_avail(g, buf_gva, &avail) : NULL;
+    if (count && !buf) return -LINUX_EFAULT;
     if (count > avail) count = avail;
 
-    ssize_t ret = write(host_fd, buf, count);
+    struct iovec iov = { buf, (size_t)count };
+    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+    ssize_t ret = seqpacket ? hl_seqpacket_sendmsg(host_fd, &msg, 0)
+                            : write(host_fd, buf, count);
+    if (fd_table[fd].type == FD_SOCKET)
+        hl_trace_socket_io(host_fd, "write", ret);
     if (ret < 0) {
         int saved_errno = errno;
         if (saved_errno == EPIPE) signal_queue(LINUX_SIGPIPE);
@@ -349,7 +358,13 @@ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
     if (!buf) return -LINUX_EFAULT;
     if (count > avail) count = avail;
 
-    ssize_t ret = read(host_fd, buf, count);
+    struct iovec iov = { buf, (size_t)count };
+    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+    ssize_t ret = fd_table[fd].type == FD_SEQPACKET
+                  ? hl_seqpacket_recvmsg(host_fd, &msg, 0)
+                  : read(host_fd, buf, count);
+    if (fd_table[fd].type == FD_SOCKET)
+        hl_trace_socket_io(host_fd, "read", ret);
     return ret < 0 ? linux_errno() : ret;
 }
 
@@ -427,6 +442,11 @@ int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
     {
         hl_fd_ref_t ref;
         if (hl_fd_get(fd, &ref) == 0) {
+            if (ref.of && ref.of->ops && ref.of->ops->readv) {
+                int64_t r = ref.of->ops->readv(ref.of, ref.host_fd, g, iov_gva, iovcnt);
+                hl_fd_put(&ref);
+                return r;
+            }
             if (ref.of && ref.of->ops && ref.of->ops->read) {
                 int64_t total = 0;
                 for (int i = 0; i < iovcnt; i++) {
@@ -476,7 +496,11 @@ int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
     int64_t err = build_host_iov(g, iov_gva, iovcnt, host_iov);
     if (err < 0) return err;
 
-    ssize_t ret = readv(host_fd, host_iov, iovcnt);
+    struct msghdr msg = { .msg_iov = host_iov, .msg_iovlen = iovcnt };
+    ssize_t ret = fd_table[fd].type == FD_SEQPACKET
+                  ? hl_seqpacket_recvmsg(host_fd, &msg, 0)
+                  : readv(host_fd, host_iov, iovcnt);
+    hl_trace_socket_io(host_fd, "readv", ret);
     return ret < 0 ? linux_errno() : ret;
 }
 
@@ -504,6 +528,11 @@ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
     {
         hl_fd_ref_t ref;
         if (hl_fd_get(fd, &ref) == 0) {
+            if (ref.of && ref.of->ops && ref.of->ops->writev) {
+                int64_t r = ref.of->ops->writev(ref.of, ref.host_fd, g, iov_gva, iovcnt);
+                hl_fd_put(&ref);
+                return r;
+            }
             if (ref.of && ref.of->ops && ref.of->ops->write) {
                 int64_t total = 0;
                 for (int i = 0; i < iovcnt; i++) {
@@ -538,7 +567,11 @@ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
     int64_t err = build_host_iov(g, iov_gva, iovcnt, host_iov);
     if (err < 0) return err;
 
-    ssize_t ret = writev(host_fd, host_iov, iovcnt);
+    struct msghdr msg = { .msg_iov = host_iov, .msg_iovlen = iovcnt };
+    ssize_t ret = fd_table[fd].type == FD_SEQPACKET
+                  ? hl_seqpacket_sendmsg(host_fd, &msg, 0)
+                  : writev(host_fd, host_iov, iovcnt);
+    hl_trace_socket_io(host_fd, "writev", ret);
     if (ret < 0) {
         int saved_errno = errno;
         if (saved_errno == EPIPE) signal_queue(LINUX_SIGPIPE);
@@ -1209,6 +1242,12 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
     if (host_fd < 0) return -LINUX_EBADF;
 
     switch (request) {
+    case 0x8912: /* Linux SIOCGIFCONF */
+        return hl_net_ifconf(g, host_fd, arg);
+    case 0x8913: /* Linux SIOCGIFFLAGS */
+    case 0x8927: /* Linux SIOCGIFHWADDR */
+        return hl_net_ifreq(g, host_fd, request, arg);
+
     case ROSETTA_VZ_CHECK: {
         /* Rosetta environment check. Returns a 69-byte signature that
          * rosetta memcmp's against an embedded constant to verify it's
@@ -1414,7 +1453,21 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
         return 0;
     }
 
+    case LINUX_FIONBIO: {
+        /* Python socket.setblocking() uses this on the GLib wakeup pair.
+         * Pass the flag through the Darwin ioctl, preserving e.g. O_APPEND. */
+        int32_t value;
+        if (guest_read(g, arg, &value, sizeof(value)) < 0)
+            return -LINUX_EFAULT;
+        int enabled = value != 0;
+        if (ioctl(host_fd, FIONBIO, &enabled) < 0)
+            return linux_errno();
+        return 0;
+    }
+
     case LINUX_FIONREAD: {
+        if (fd_table[fd].type == FD_SEQPACKET)
+            return -LINUX_EOPNOTSUPP;
         /* Get bytes available for reading */
         int avail = 0;
         if (ioctl(host_fd, FIONREAD, &avail) < 0)

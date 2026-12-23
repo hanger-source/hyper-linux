@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /*
  * syscall_shm.c — SysV SHM via host shmget/shmat + HVF mapping into guest
  *
@@ -26,6 +27,8 @@
 #include "trace.h"
 
 #include <errno.h>
+#include <libproc.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,6 +52,7 @@
 #define LINUX_SHM_STAT   13
 #define LINUX_SHM_RDONLY 010000
 #define LINUX_SHM_REMAP  040000
+#define LINUX_SHM_DEST   01000
 #define LINUX_SHM_LOCK   11
 #define LINUX_SHM_UNLOCK 12
 #endif
@@ -107,6 +111,9 @@ typedef struct {
     int nattach;
     int stage2_stolen; /* 1 if we replaced primary Stage-2 at ipa */
     int rmid_pending;  /* IPC_RMID seen while still attached (deferred free) */
+    int private_creator; /* Only this host process owns the IPC_PRIVATE id. */
+    int defer_host_rmid;
+    int borrowed;  /* Foreign XShm probe: drop at last detach, never remove. */
 } hl_shm_seg_t;
 
 static hl_shm_seg_t segs[HL_SHM_MAX];
@@ -187,7 +194,7 @@ hl_shm_restore_stage2(guest_t *g, uint64_t ipa, size_t ipa_span)
     }
 }
 
-/* Linux shmid_ds is large; we only need shm_segsz for IPC_STAT consumers. */
+/* Linux arm64 shmid_ds. X11 also checks the owner and access mode. */
 typedef struct {
     uint32_t __key;
     uint32_t uid, gid, cuid, cgid;
@@ -310,6 +317,7 @@ sys_shmget(guest_t *g, int64_t key, uint64_t size, int shmflg)
         s = alloc_slot();
         if (s) {
             s->host_shmid = host_id;
+            s->private_creator = hkey == IPC_PRIVATE;
             s->size = (size_t)size;
             s->map_size = align_host_page((size_t)size);
             s->ipa_span = align_2mb(s->map_size);
@@ -318,13 +326,45 @@ sys_shmget(guest_t *g, int64_t key, uint64_t size, int shmflg)
     pthread_mutex_unlock(&shm_lock);
 
     if (!s) {
-        shmctl(host_id, IPC_RMID, NULL);
+        /* Only a newly allocated id belongs to this failed shmget. */
+        if (hkey == IPC_PRIVATE ||
+            (host_flags & (IPC_CREAT | IPC_EXCL)) == (IPC_CREAT | IPC_EXCL))
+            shmctl(host_id, IPC_RMID, NULL);
         return -LINUX_ENOSPC;
     }
 
     hl_trace(HL_TRACE_SYS, "shmget key=%lld size=%llu flags=0%o → shmid=%d",
              (long long)key, (unsigned long long)size, shmflg, host_id);
     return host_id;
+}
+
+/* Qt probes MIT-SHM with a one-byte, owner-only SysV segment even on
+ * servers that transfer the real buffers using SCM_RIGHTS. The trusted
+ * launcher may opt its display process into accepting just these probes
+ * from one other detached session that it owns. Never trust a guest PID
+ * or make general same-uid host segments visible. */
+static int
+is_peer_xshm_probe(const struct shmid_ds *ds)
+{
+    const char *value = getenv("HL_XSHM_PROBE_SID");
+    if (!value || !*value || ds->shm_segsz != 1 || !ds->shm_nattch ||
+        ds->shm_perm._key != IPC_PRIVATE || (ds->shm_perm.mode & 0777) != 0600 ||
+        ds->shm_perm.uid != geteuid() || ds->shm_perm.cuid != geteuid())
+        return 0;
+
+    char *end;
+    long sid = strtol(value, &end, 10);
+    if (*end || sid <= 1 || sid > INT_MAX || ds->shm_cpid <= 1 ||
+        getsid(ds->shm_cpid) != sid || getsid((pid_t)sid) != sid)
+        return 0;
+
+    struct proc_bsdinfo leader;
+    pid_t parent = getppid();
+    return parent > 1 &&
+           proc_pidinfo((pid_t)sid, PROC_PIDTBSDINFO, 0, &leader, sizeof(leader)) ==
+               (int)sizeof(leader) &&
+           leader.pbi_ppid == (uint32_t)parent && leader.pbi_uid == geteuid() &&
+           ds->shm_ctime >= (time_t)leader.pbi_start_tvsec;
 }
 
 int64_t
@@ -345,21 +385,20 @@ sys_shmat(guest_t *g, int shmid, uint64_t shmaddr, int shmflg)
     int slot_is_new = 0;
     s = find_by_shmid(shmid);
     if (!s) {
-        /* Adopt a segment we created but no longer track — but ONLY our
-         * own. Adopting any shmid the guest names let it enumerate and map
-         * the SysV segments of unrelated same-uid host processes straight
-         * into its address space. */
+        /* Recover our own segment or an explicitly scoped peer probe. */
         if (shmctl(shmid, IPC_STAT, &ds) != 0) {
             pthread_mutex_unlock(&shm_lock);
             return -LINUX_EINVAL;
         }
-        if (ds.shm_cpid != getpid()) {
+        int borrowed = ds.shm_cpid != getpid();
+        if (borrowed && !is_peer_xshm_probe(&ds)) {
             pthread_mutex_unlock(&shm_lock);
             return -LINUX_EACCES;
         }
         s = alloc_slot();
         if (s) {
             slot_is_new = 1;
+            s->borrowed = borrowed;
             s->host_shmid = shmid;
             s->size = ds.shm_segsz ? (size_t)ds.shm_segsz : (size_t)HL_SHM_2MB;
             s->map_size = align_host_page(s->size);
@@ -391,7 +430,7 @@ sys_shmat(guest_t *g, int shmid, uint64_t shmaddr, int shmflg)
      * the flag was defined but silently ignored. Reject it rather than
      * pretend, so a guest relying on remap semantics fails loudly. */
     if ((shmflg & LINUX_SHM_REMAP) && shmaddr != 0)
-        return -LINUX_EINVAL;
+        SHMAT_FAIL(-LINUX_EINVAL);
 
     if (!s->host_addr) {
         host = shmat(shmid, NULL, host_flg);
@@ -617,15 +656,33 @@ hl_shm_find_guest_va(guest_t *g, size_t ipa_span)
 static void
 shm_release_locked(guest_t *g, hl_shm_seg_t *s)
 {
-    if (s->host_addr) {
-        shmdt(s->host_addr);
-        s->host_addr = NULL;
-    }
     if (s->stage2_stolen && s->ipa) {
         hl_shm_restore_stage2(g, s->ipa, s->ipa_span);
         s->stage2_stolen = 0;
     }
-    memset(s, 0, sizeof(*s));
+    if (s->defer_host_rmid && shmctl(s->host_shmid, IPC_RMID, NULL) < 0 &&
+        errno != EINVAL && errno != EIDRM)
+        perror("hl: deferred IPC_RMID");
+    if (s->host_addr)
+        shmdt(s->host_addr);
+    if (s->rmid_pending || s->borrowed) {
+        memset(s, 0, sizeof(*s));
+    } else {
+        /* exec drops attachments but preserves the right to reattach or
+         * remove an unmarked segment, including one inherited across fork. */
+        s->host_addr = NULL;
+        s->ipa = s->guest_va = 0;
+        s->nattach = s->nattach_va = 0;
+    }
+}
+
+void hl_shm_detach_all(guest_t *g)
+{
+    pthread_mutex_lock(&shm_lock);
+    for (int i = 0; i < HL_SHM_MAX; ++i)
+        if (segs[i].used && segs[i].host_addr)
+            shm_release_locked(g, &segs[i]);
+    pthread_mutex_unlock(&shm_lock);
 }
 
 int64_t
@@ -657,8 +714,8 @@ sys_shmdt(guest_t *g, uint64_t shmaddr)
     if (s->nattach == 0) {
         s->nattach_va = 0;
         s->guest_va = 0;
-        if (s->rmid_pending) {
-            /* Marked destroyed earlier; last guest detach frees it now. */
+        if (s->rmid_pending || s->borrowed) {
+            /* Remove an owned, deleted segment or drop a peer attachment. */
             shm_release_locked(g, s);
         }
         /* Else keep host mapping + Stage-2 for X server attach. */
@@ -678,33 +735,30 @@ sys_shmctl(guest_t *g, int shmid, int cmd, uint64_t buf_gva)
     if (cmd == LINUX_IPC_RMID) {
         pthread_mutex_lock(&shm_lock);
         s = find_by_shmid(shmid);
-        /*
-         * SysV IPC_RMID only *marks* a segment destroyed: it must stay
-         * usable until the last attacher detaches. The host kernel already
-         * honours that, so forward the call — but do NOT tear down our own
-         * mapping while the guest is still attached.
-         *
-         * GTK+ 1.2 (gdk/gdkimage.c) RMIDs immediately after XShmAttach and
-         * then writes the image pixels. Releasing the stolen Stage-2 slice
-         * here silently redirected those writes into ordinary guest RAM,
-         * so the X server read a zero-filled segment — every XMMS skin
-         * pixmap came out black, on both the AppKit and Xplugin paths.
-         */
-        int rmid_rc = shmctl(shmid, IPC_RMID, NULL);
-        if (rmid_rc < 0 && !s) {
-            /* Propagate the real error (EINVAL/EPERM) instead of always
-             * reporting success. */
-            int e = errno;
+        /* Linux permits another shmat after IPC_RMID while the segment is
+         * attached. Darwin rejects it immediately. Qt requests removal
+         * before XShmAttach, so preserve the private id as well as the
+         * mapping. A keyed segment must still lose its key immediately. */
+        if (!s) {
             pthread_mutex_unlock(&shm_lock);
-            errno = e;
-            return linux_errno();
+            return -LINUX_EINVAL;
         }
-        if (s) {
-            if (s->nattach > 0)
-                s->rmid_pending = 1; /* freed by the last sys_shmdt */
-            else
-                shm_release_locked(g, s);
+        if (s->borrowed) {
+            pthread_mutex_unlock(&shm_lock);
+            return -LINUX_EPERM;
         }
+        if (!s->rmid_pending) {
+            if (s->private_creator && s->nattach > 0) {
+                s->defer_host_rmid = 1;
+                hl_trace(HL_TRACE_SYS, "defer private IPC_RMID shmid=%d", shmid);
+            } else if (shmctl(shmid, IPC_RMID, NULL) < 0) {
+                int err = linux_errno();
+                pthread_mutex_unlock(&shm_lock);
+                return err;
+            }
+            s->rmid_pending = 1;
+        }
+        if (!s->nattach) shm_release_locked(g, s);
         pthread_mutex_unlock(&shm_lock);
         return 0;
     }
@@ -728,11 +782,22 @@ sys_shmctl(guest_t *g, int shmid, int cmd, uint64_t buf_gva)
             pthread_mutex_unlock(&shm_lock);
             ret_id = target;
         }
-        if (shmctl(target, IPC_STAT, &ds) < 0)
-            return linux_errno();
+        pthread_mutex_lock(&shm_lock);
+        s = find_by_shmid(target);
+        if (!s || shmctl(target, IPC_STAT, &ds) < 0) {
+            int err = s ? (int)linux_errno() : -LINUX_EINVAL;
+            pthread_mutex_unlock(&shm_lock);
+            return err;
+        }
         memset(&lds, 0, sizeof(lds));
+        lds.uid = host_uid_to_linux(ds.shm_perm.uid);
+        lds.gid = host_gid_to_linux(ds.shm_perm.gid);
+        lds.cuid = host_uid_to_linux(ds.shm_perm.cuid);
+        lds.cgid = host_gid_to_linux(ds.shm_perm.cgid);
+        lds.mode = (ds.shm_perm.mode & 0777) | (s->rmid_pending ? LINUX_SHM_DEST : 0);
         lds.shm_segsz = ds.shm_segsz;
         lds.shm_nattch = (uint64_t)ds.shm_nattch;
+        pthread_mutex_unlock(&shm_lock);
         if (guest_write(g, buf_gva, &lds, sizeof(lds)) < 0)
             return -LINUX_EFAULT;
         return ret_id;
@@ -817,6 +882,7 @@ hl_shm_fork_export(hl_shm_fork_rec_t *out, int max)
         out[n].nattach      = segs[i].nattach;
         out[n].rmid_pending = segs[i].rmid_pending;
         out[n].nattach_va   = segs[i].nattach_va;
+        out[n].borrowed     = segs[i].borrowed;
         for (int k = 0; k < HL_SHM_FORK_MAX_ATTACH; k++)
             out[n].attach_va[k] = (k < segs[i].nattach_va)
                                 ? segs[i].attach_va[k] : 0;
@@ -845,6 +911,7 @@ hl_shm_fork_import(guest_t *g, const hl_shm_fork_rec_t *in, int n)
         s->host_shmid   = in[i].host_shmid;
         s->nattach      = in[i].nattach;
         s->rmid_pending = in[i].rmid_pending;
+        s->borrowed     = in[i].borrowed;
         s->size         = (size_t)in[i].size;
         s->map_size     = (size_t)in[i].map_size;
         s->ipa_span     = (size_t)in[i].ipa_span;

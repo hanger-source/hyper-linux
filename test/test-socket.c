@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* test-socket.c — Test socket syscalls (AF_UNIX socketpair)
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -11,10 +12,14 @@
  * 2. write/read through socketpair transfers data correctly
  * 3. getsockopt(SO_TYPE) returns SOCK_STREAM
  * 4. shutdown(SHUT_WR) causes read to return 0 (EOF)
+ * 5. FIONBIO changes the open file description, not its peer
  */
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 
 int main(void) {
@@ -78,6 +83,23 @@ int main(void) {
         failures++;
     }
 
+    printf("test-socket: 5. FIONBIO on a wakeup socket... ");
+    int copy = dup(sv[0]);
+    int on = 1, off = 0;
+    if (copy < 0 || ioctl(sv[0], FIONBIO, &on) < 0 ||
+        !(fcntl(copy, F_GETFL) & O_NONBLOCK) ||
+        (fcntl(sv[1], F_GETFL) & O_NONBLOCK) ||
+        read(copy, buf2, 1) != -1 || errno != EAGAIN ||
+        ioctl(copy, FIONBIO, &off) < 0 ||
+        (fcntl(sv[0], F_GETFL) & O_NONBLOCK) ||
+        write(sv[1], "x", 1) != 1 || read(sv[0], buf2, 1) != 1 ||
+        buf2[0] != 'x') {
+        printf("FAIL\n");
+        failures++;
+    } else {
+        printf("PASS\n");
+    }
+    if (copy >= 0) close(copy);
     close(sv[0]);
     close(sv[1]);
 

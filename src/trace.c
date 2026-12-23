@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* trace.c — Category-based tracing for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -31,12 +32,14 @@ static const struct cat_name cats[] = {
     { "proc",  HL_TRACE_PROC },
     { "fork",  HL_TRACE_FORK },
     { "sys",   HL_TRACE_SYS },
+    { "net",   HL_TRACE_NET },
+    { "abi",   HL_TRACE_ABI },
     { "all",   HL_TRACE_ALL },
     { NULL, 0 }
 };
 
 const char *hl_trace_category_names(void) {
-    return "fs,fd,dev,audio,proc,fork,sys,all";
+    return "fs,fd,dev,audio,proc,fork,sys,net,abi,all";
 }
 
 int hl_trace_parse(const char *spec, uint32_t *out_mask,
@@ -179,6 +182,8 @@ void hl_tracev(uint32_t cat, const char *fmt, va_list ap) {
     else if (cat & HL_TRACE_PROC) cname = "proc";
     else if (cat & HL_TRACE_FORK) cname = "fork";
     else if (cat & HL_TRACE_SYS) cname = "sys";
+    else if (cat & HL_TRACE_NET) cname = "net";
+    else if (cat & HL_TRACE_ABI) cname = "abi";
 
     char body[1024];
     vsnprintf(body, sizeof(body), fmt, ap);

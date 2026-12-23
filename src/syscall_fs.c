@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* syscall_fs.c — Filesystem syscall handlers for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -30,6 +31,8 @@
 #include "device.h"
 #include "audio_oss.h"  /* hl_oss_fd_stat_meta */
 #include "trace.h"
+#include "thread.h"
+#include "file_mmap.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +43,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/mount.h>
+#include <sys/mman.h>
 #include <sys/xattr.h>
 #include <pthread.h>
 
@@ -61,8 +65,8 @@ static void translate_stat(const struct stat *mac, linux_stat_t *lin) {
     lin->st_ino     = mac->st_ino;
     lin->st_mode    = mac->st_mode;
     lin->st_nlink   = (uint32_t)mac->st_nlink;
-    lin->st_uid     = mac->st_uid;
-    lin->st_gid     = mac->st_gid;
+    lin->st_uid     = host_uid_to_linux(mac->st_uid);
+    lin->st_gid     = host_gid_to_linux(mac->st_gid);
     lin->st_rdev    = mac_to_linux_dev(mac->st_rdev);
     lin->st_size    = mac->st_size;
     lin->st_blksize = (int32_t)mac->st_blksize;
@@ -385,21 +389,34 @@ static int host_dirfd_for_op(int dirfd, const char *guest_path) {
     return hfd < 0 ? -1 : hfd;
 }
 
-/* Synthetic directory: the immediate children of a mount-ancestor path,
- * snapshotted at open() the way a real DIR* snapshots its stream. */
 typedef struct {
+    uint32_t magic;
     int  n;
     int  pos;
-    int  refcount;   /* shared across dup; freed when it hits 0 */
+    int  proc_kind;
+    _Atomic uint32_t status_flags;
     char guest_path[HL_VFS_PATH_MAX];  /* so it works as a dirfd (V17) */
     char names[HL_VFS_SYNTH_MAX][HL_VFS_NAME_MAX];
+    uint8_t types[HL_VFS_SYNTH_MAX];
+} hl_vdir_state_t;
+
+/* Backing remains internal, never available through fd_to_host(). The shared
+ * cursor survives dup/fork without exposing host directory descriptors. */
+typedef struct {
+    int refcount;
+    int backing_fd;
+    hl_vdir_state_t *state;
 } hl_vdir_t;
 
 /* Release a reference to a synthetic-dir object (dup-shared). */
 void hl_vdir_release(void *p) {
     hl_vdir_t *vd = p;
     if (!vd) return;
-    if (--vd->refcount <= 0) free(vd);
+    if (--vd->refcount <= 0) {
+        munmap(vd->state, sizeof(*vd->state));
+        close(vd->backing_fd);
+        free(vd);
+    }
 }
 void hl_vdir_retain(void *p) {
     hl_vdir_t *vd = p;
@@ -408,7 +425,36 @@ void hl_vdir_retain(void *p) {
 /* Guest path a synthetic-dir fd represents, so it can serve as a dirfd. */
 const char *hl_vdir_path(const void *p) {
     const hl_vdir_t *vd = p;
-    return (vd && vd->guest_path[0]) ? vd->guest_path : NULL;
+    return (vd && vd->state->guest_path[0]) ? vd->state->guest_path : NULL;
+}
+
+int hl_vdir_export(const void *p) {
+    const hl_vdir_t *vd = p;
+    return vd ? dup(vd->backing_fd) : -1;
+}
+
+void *hl_vdir_import(int host_fd) {
+    struct stat st;
+    if (fstat(host_fd, &st) < 0 || st.st_size != sizeof(hl_vdir_state_t)) {
+        close(host_fd);
+        return NULL;
+    }
+    hl_vdir_state_t *state = mmap(NULL, sizeof(*state), PROT_READ | PROT_WRITE,
+                                  MAP_SHARED, host_fd, 0);
+    if (state == MAP_FAILED) { close(host_fd); return NULL; }
+    if (state->magic != 0x484c5644 ||
+        !memchr(state->guest_path, '\0', sizeof(state->guest_path)) ||
+        state->n < 0 || state->n > HL_VFS_SYNTH_MAX) {
+        munmap(state, sizeof(*state));
+        close(host_fd);
+        return NULL;
+    }
+    hl_vdir_t *vd = calloc(1, sizeof(*vd));
+    if (!vd) { munmap(state, sizeof(*state)); close(host_fd); return NULL; }
+    vd->refcount = 1;
+    vd->backing_fd = host_fd;
+    vd->state = state;
+    return vd;
 }
 
 /* stat() for a synthetic directory: a read-only, execute-searchable dir
@@ -429,13 +475,59 @@ static int64_t vdir_fill_stat(guest_t *g, uint64_t stat_gva) {
     return 0;
 }
 
-static hl_vdir_t *vdir_create(const char *guest_abs) {
-    hl_vdir_t *vd = calloc(1, sizeof(*vd));
-    if (!vd) return NULL;
-    vd->refcount = 1;
-    snprintf(vd->guest_path, sizeof(vd->guest_path), "%s", guest_abs);
-    vd->n = hl_vfs_list_synthetic(guest_abs, vd->names, HL_VFS_SYNTH_MAX);
-    return vd;
+static hl_vdir_t *vdir_create(const char *guest_abs, int flags) {
+    char temp[] = "/tmp/hl-vdir-XXXXXX";
+    int fd = mkstemp(temp);
+    if (fd < 0) return NULL;
+    unlink(temp);
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    hl_vdir_state_t state = { .magic = 0x484c5644,
+                              .proc_kind = proc_directory_kind(guest_abs) };
+    atomic_init(&state.status_flags,
+                (uint32_t)flags & ~(LINUX_O_CLOEXEC | LINUX_O_CREAT |
+                                   LINUX_O_EXCL | LINUX_O_NOCTTY | LINUX_O_TRUNC));
+    snprintf(state.guest_path, sizeof(state.guest_path), "%s", guest_abs);
+    const char *const root[] = { "self", "cpuinfo", "meminfo", "stat", "uptime",
+                                "loadavg", "version", "filesystems" };
+    const char *const self[] = { "fd", "task", "io", "stat", "status", "cmdline", "maps",
+                                "exe", "cwd", "mountinfo", "mounts" };
+    if (state.proc_kind == 1 || state.proc_kind == 2) {
+        const char *const *names = state.proc_kind == 1 ? root : self;
+        state.n = state.proc_kind == 1 ? sizeof(root) / sizeof(*root)
+                                      : sizeof(self) / sizeof(*self);
+        for (int i = 0; i < state.n; i++) {
+            snprintf(state.names[i], sizeof(state.names[i]), "%s", names[i]);
+            state.types[i] = (!strcmp(names[i], "fd") ||
+                              !strcmp(names[i], "task")) ? DT_DIR :
+                (!strcmp(names[i], "self") || !strcmp(names[i], "exe") ||
+                 !strcmp(names[i], "cwd")) ? DT_LNK : DT_REG;
+        }
+        if (state.proc_kind == 1) {
+            snprintf(state.names[state.n], sizeof(state.names[state.n]),
+                     "%lld", (long long)proc_get_pid());
+            state.types[state.n++] = DT_DIR;
+        }
+    } else if (!state.proc_kind) {
+        state.n = hl_vfs_list_synthetic(guest_abs, state.names, HL_VFS_SYNTH_MAX);
+        memset(state.types, DT_DIR, sizeof(state.types));
+    }
+    if (write(fd, &state, sizeof(state)) != sizeof(state)) {
+        close(fd);
+        return NULL;
+    }
+    return hl_vdir_import(fd);
+}
+
+static int64_t vdir_open(const char *path, int flags) {
+    if (flags & (LINUX_O_WRONLY | LINUX_O_RDWR | LINUX_O_CREAT))
+        return -LINUX_EISDIR;
+    hl_vdir_t *vd = vdir_create(path, flags);
+    if (!vd) return -LINUX_ENOMEM;
+    int fd = fd_alloc(FD_VIRTUAL_DIR, -1);
+    if (fd < 0) { hl_vdir_release(vd); return -LINUX_EMFILE; }
+    fd_table[fd].dir = vd;
+    fd_table[fd].linux_flags = flags;
+    return fd;
 }
 
 /* ---------- open/close ---------- */
@@ -445,6 +537,9 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
     char path[LINUX_PATH_MAX];
     if (guest_read_str(g, path_gva, path, sizeof(path)) < 0)
         return -LINUX_EFAULT;
+
+    if (proc_directory_kind(path))
+        return vdir_open(path, linux_flags);
 
     /* Virtual device registry (OSS /dev/dsp, migrated pseudo devices). */
     {
@@ -512,6 +607,8 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
             return rc;
         }
         if (r.is_virtual) {
+            if (proc_directory_kind(r.guest_abs))
+                return vdir_open(r.guest_abs, linux_flags);
             int64_t dfd = hl_device_open(r.guest_abs, linux_flags, mode);
             if (dfd != -2) return dfd;
             intercepted = proc_intercept_open(g, r.guest_abs, linux_flags, mode);
@@ -529,16 +626,7 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
              * opendir("/") failed with ENOENT. Hand back a synthetic
              * directory fd that getdents64 fills from the mount table. */
             if (hl_vfs_is_synthetic_dir(r.guest_abs)) {
-                if (linux_flags & (LINUX_O_WRONLY | LINUX_O_RDWR |
-                                   LINUX_O_CREAT))
-                    return -LINUX_EISDIR;
-                hl_vdir_t *vd = vdir_create(r.guest_abs);
-                if (!vd) return -LINUX_ENOMEM;
-                int guest_fd = fd_alloc(FD_VIRTUAL_DIR, -1);
-                if (guest_fd < 0) { free(vd); return -LINUX_EMFILE; }
-                fd_table[guest_fd].dir = vd;
-                fd_table[guest_fd].linux_flags = linux_flags;
-                return guest_fd;
+                return vdir_open(r.guest_abs, linux_flags);
             }
             return -LINUX_ENOENT;
         }
@@ -630,6 +718,7 @@ do_open:
         }
     }
 
+    if (!is_dir) hl_file_mmap_prepare_fd(guest_fd);
     return guest_fd;
     } /* do_open block */
 }
@@ -792,10 +881,13 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
                 int rr = resolve_path_for_op_ex(dirfd, path, 0, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), hostbuf,
                                              sizeof(hostbuf), &stat_path, NULL);
                 if (rr < 0) return rr;
+                intercepted = proc_intercept_stat(stat_path, &mac_st);
+                if (intercepted == -1) return linux_errno();
                 int use_dirfd = (hl_vfs_mode() == HL_FS_ROOTED)
                     ? host_dirfd_for_resolved() : host_dirfd;
                 int mac_flags = translate_at_flags(flags);
-                if (fstatat(use_dirfd, stat_path, &mac_st, mac_flags) < 0)
+                if (intercepted == -2 &&
+                    fstatat(use_dirfd, stat_path, &mac_st, mac_flags) < 0)
                     return linux_errno();
             }
         }
@@ -928,6 +1020,9 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
         int rr = resolve_path_for_op_ex(dirfd, path, 0, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), hostbuf, sizeof(hostbuf),
                                      &statx_path, NULL);
         if (rr < 0) return rr;
+        int pi = proc_intercept_stat(statx_path, &mac_st);
+        if (pi == -1) return linux_errno();
+        if (pi == 0) goto statx_have_stat;
         if (hl_vfs_mode() == HL_FS_ROOTED)
             host_dirfd = host_dirfd_for_resolved();
         int mac_flags = translate_at_flags(flags);
@@ -943,8 +1038,8 @@ statx_have_stat:
     sx.stx_mask = STATX_BASIC_STATS;
     sx.stx_blksize = (uint32_t)mac_st.st_blksize;
     sx.stx_nlink = (uint32_t)mac_st.st_nlink;
-    sx.stx_uid = mac_st.st_uid;
-    sx.stx_gid = mac_st.st_gid;
+    sx.stx_uid = host_uid_to_linux(mac_st.st_uid);
+    sx.stx_gid = host_gid_to_linux(mac_st.st_gid);
     sx.stx_mode = (uint16_t)mac_st.st_mode;
     sx.stx_ino = mac_st.st_ino;
     sx.stx_size = mac_st.st_size;
@@ -1039,6 +1134,15 @@ int64_t sys_dup3(int oldfd, int newfd, int linux_flags) {
     if (fd_table[oldfd].desc)
         return hl_fd_dup3(oldfd, newfd, linux_flags);
 
+    if (fd_table[oldfd].type == FD_VIRTUAL_DIR && fd_table[oldfd].dir) {
+        void *vd = fd_table[oldfd].dir;
+        hl_vdir_retain(vd);
+        fd_alloc_at(newfd, FD_VIRTUAL_DIR, -1);
+        fd_table[newfd].dir = vd;
+        fd_table[newfd].linux_flags = linux_flags & LINUX_O_CLOEXEC;
+        return newfd;
+    }
+
     int host_fd = fd_to_host(oldfd);
     if (host_fd < 0) return -LINUX_EBADF;
 
@@ -1081,6 +1185,18 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
     if (fd < 0 || fd >= FD_TABLE_SIZE) return -LINUX_EBADF;
     if (fd_table[fd].type == FD_CLOSED) return -LINUX_EBADF;
 
+    if (fd_table[fd].type == FD_VIRTUAL_DIR &&
+        (cmd == 0 || cmd == 1030)) {
+        if (arg >= FD_TABLE_SIZE) return -LINUX_EINVAL;
+        int newfd = fd_alloc_from((int)arg, FD_VIRTUAL_DIR, -1);
+        if (newfd < 0) return -LINUX_EMFILE;
+        hl_vdir_retain(fd_table[fd].dir);
+        fd_table[newfd].dir = fd_table[fd].dir;
+        fd_table[newfd].linux_flags = fd_table[fd].linux_flags & ~LINUX_O_CLOEXEC;
+        if (cmd == 1030) fd_table[newfd].linux_flags |= LINUX_O_CLOEXEC;
+        return newfd;
+    }
+
     /* F_GETFD/F_SETFD touch only descriptor state, so they must work even
      * for fds with no host alias (/dev/mixer installs host_fd == -1).
      * Checking fd_to_host() first made every fcntl on such a descriptor
@@ -1096,6 +1212,21 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
         return 0;
     default:
         break;
+    }
+
+    if (fd_table[fd].type == FD_VIRTUAL_DIR && (cmd == 3 || cmd == 4)) {
+        hl_vdir_t *vd = fd_table[fd].dir;
+        if (cmd == 3)
+            return atomic_load(&vd->state->status_flags);
+        if (arg & LINUX_O_DIRECT) return -LINUX_EINVAL;
+        /* Status belongs to the shared open description, unlike CLOEXEC.
+         * Include Linux O_ASYNC/O_NOATIME, which have no directory side effect. */
+        const uint32_t mutable = LINUX_O_APPEND | LINUX_O_NONBLOCK |
+                                 0x2000 | 0x40000;
+        uint32_t old = atomic_load(&vd->state->status_flags);
+        while (!atomic_compare_exchange_weak(&vd->state->status_flags, &old,
+                (old & ~mutable) | ((uint32_t)arg & mutable))) {}
+        return 0;
     }
 
     /* Descriptor-backed fds keep the guest-visible status flags on the
@@ -1207,11 +1338,18 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
         memcpy(&l_start,  lflock + 8, 8);   /* offset 8 due to padding */
         memcpy(&l_len,    lflock + 16, 8);
 
+        short mac_type;
+        switch (l_type) {
+        case 0: mac_type = F_RDLCK; break;
+        case 1: mac_type = F_WRLCK; break;
+        case 2: mac_type = F_UNLCK; break;
+        default: return -LINUX_EINVAL;
+        }
         struct flock mac_fl = {
             .l_start  = l_start,
             .l_len    = l_len,
             .l_pid    = 0,
-            .l_type   = l_type,   /* F_RDLCK=0, F_WRLCK=1, F_UNLCK=2 same on both */
+            .l_type   = mac_type,
             .l_whence = l_whence, /* SEEK_SET=0, SEEK_CUR=1, SEEK_END=2 same */
         };
 
@@ -1221,7 +1359,13 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
 
         /* For F_GETLK, write back the result */
         if (cmd == 5) {
-            int16_t rt = mac_fl.l_type, rw = mac_fl.l_whence;
+            int16_t rt, rw = mac_fl.l_whence;
+            switch (mac_fl.l_type) {
+            case F_RDLCK: rt = 0; break;
+            case F_WRLCK: rt = 1; break;
+            case F_UNLCK: rt = 2; break;
+            default: return -LINUX_EIO;
+            }
             int64_t rs = mac_fl.l_start, rl = mac_fl.l_len;
             int32_t rp = mac_fl.l_pid;
             memset(lflock, 0, sizeof(lflock));
@@ -1313,24 +1457,46 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
     if (fd_table[fd].type == FD_CLOSED) return -LINUX_EBADF;
 
     if (fd_table[fd].type == FD_VIRTUAL_DIR) {
-        hl_vdir_t *vd = (hl_vdir_t *)fd_table[fd].dir;
-        if (!vd) return -LINUX_ENOTDIR;
+        hl_vdir_t *dir = fd_table[fd].dir;
+        if (!dir) return -LINUX_ENOTDIR;
+        hl_vdir_state_t *vd = dir->state;
         if (!guest_ptr(g, buf_gva)) return -LINUX_EFAULT;
         size_t pos = 0;
         uint8_t ent[280];
+        int64_t tids[MAX_THREADS];
+        int tasks = vd->proc_kind == 4 ? proc_task_tids(tids, MAX_THREADS) : 0;
         /* "." and ".." first, then one entry per child mount component. */
-        while (vd->pos < vd->n + 2) {
-            const char *name = (vd->pos == 0) ? "."
-                             : (vd->pos == 1) ? ".."
-                             : vd->names[vd->pos - 2];
+        int end = vd->proc_kind == 3 ? FD_TABLE_SIZE + 2 :
+                  vd->proc_kind == 4 ? tasks + 2 : vd->n + 2;
+        while (vd->pos < end) {
+            char number[24];
+            uint8_t type = DT_DIR;
+            const char *name;
+            if (vd->pos < 2) {
+                name = vd->pos == 0 ? "." : "..";
+            } else if (vd->proc_kind == 3) {
+                int guest_fd = vd->pos - 2;
+                if (fd_table[guest_fd].type == FD_CLOSED) { vd->pos++; continue; }
+                snprintf(number, sizeof(number), "%d", guest_fd);
+                name = number;
+                type = DT_LNK;
+            } else if (vd->proc_kind == 4) {
+                snprintf(number, sizeof(number), "%lld",
+                         (long long)tids[vd->pos - 2]);
+                name = number;
+            } else {
+                name = vd->names[vd->pos - 2];
+                type = vd->types[vd->pos - 2];
+            }
             size_t nl = strlen(name);
             size_t reclen = (19 + nl + 1 + 7) & ~7ULL;
-            if (pos + reclen > count) break;
+            if (pos + reclen > count)
+                return pos ? (int64_t)pos : -LINUX_EINVAL;
             linux_dirent64_t lde;
             lde.d_ino    = (uint64_t)(vd->pos + 1);
             lde.d_off    = (int64_t)(vd->pos + 1);
             lde.d_reclen = (uint16_t)reclen;
-            lde.d_type   = DT_DIR;
+            lde.d_type   = type;
             memcpy(ent, &lde, sizeof(lde));
             memcpy(ent + 19, name, nl + 1);
             if (19 + nl + 1 < reclen)
@@ -1491,6 +1657,15 @@ int64_t sys_pipe2(guest_t *g, uint64_t fds_gva, int linux_flags) {
 }
 
 int64_t sys_lseek(int fd, int64_t offset, int whence) {
+    if (fd >= 0 && fd < FD_TABLE_SIZE &&
+        fd_table[fd].type == FD_VIRTUAL_DIR && fd_table[fd].dir) {
+        hl_vdir_state_t *state = ((hl_vdir_t *)fd_table[fd].dir)->state;
+        if (whence == SEEK_CUR && offset == 0) return state->pos;
+        if (whence != SEEK_SET || offset < 0 || offset > FD_TABLE_SIZE + 2)
+            return -LINUX_EINVAL;
+        state->pos = (int)offset;
+        return offset;
+    }
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
 

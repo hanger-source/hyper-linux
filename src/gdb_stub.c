@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* gdb_stub.c — GDB Remote Serial Protocol stub for guest debugging
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -372,11 +373,18 @@ static void snapshot_vcpu_regs(thread_entry_t *t) {
     /* SP */
     uint64_t sp = vcpu_get_sysreg(vcpu, HV_SYS_REG_SP_EL0);
     memcpy(s + REG_OFF_SP, &sp, 8);
-    /* PC */
-    uint64_t pc = vcpu_get_sysreg(vcpu, HV_SYS_REG_ELR_EL1);
+    /* Direct EL0 debug traps leave ELR_EL1 at the previous SVC. Stops
+     * inside the EL1 shim instead use the saved EL0 return state. */
+    uint64_t native_pstate = 0;
+    HV_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_CPSR, &native_pstate));
+    int stopped_in_el0 = (native_pstate & 0xf) == 0;
+    uint64_t pc = 0;
+    if (stopped_in_el0) HV_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_PC, &pc));
+    else pc = vcpu_get_sysreg(vcpu, HV_SYS_REG_ELR_EL1);
     memcpy(s + REG_OFF_PC, &pc, 8);
     /* CPSR (32-bit) */
-    uint64_t pstate = vcpu_get_sysreg(vcpu, HV_SYS_REG_SPSR_EL1);
+    uint64_t pstate = stopped_in_el0 ? native_pstate
+                                   : vcpu_get_sysreg(vcpu, HV_SYS_REG_SPSR_EL1);
     uint32_t cpsr = (uint32_t)pstate;
     memcpy(s + REG_OFF_CPSR, &cpsr, 4);
     /* V0-V31 */
@@ -406,6 +414,9 @@ static void snapshot_vcpu_regs(thread_entry_t *t) {
 static void restore_vcpu_regs(thread_entry_t *t) {
     hv_vcpu_t vcpu = t->vcpu;
     const uint8_t *s = t->gdb_reg_snapshot;
+    uint64_t native_pstate = 0;
+    HV_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_CPSR, &native_pstate));
+    int stopped_in_el0 = (native_pstate & 0xf) == 0;
 
     /* X0-X30 */
     for (int i = 0; i < 31; i++) {
@@ -420,11 +431,13 @@ static void restore_vcpu_regs(thread_entry_t *t) {
     /* PC */
     uint64_t pc;
     memcpy(&pc, s + REG_OFF_PC, 8);
-    vcpu_set_sysreg(vcpu, HV_SYS_REG_ELR_EL1, pc);
+    if (stopped_in_el0) HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_PC, pc));
+    else vcpu_set_sysreg(vcpu, HV_SYS_REG_ELR_EL1, pc);
     /* CPSR */
     uint32_t cpsr;
     memcpy(&cpsr, s + REG_OFF_CPSR, 4);
-    vcpu_set_sysreg(vcpu, HV_SYS_REG_SPSR_EL1, (uint64_t)cpsr);
+    if (stopped_in_el0) HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, cpsr));
+    else vcpu_set_sysreg(vcpu, HV_SYS_REG_SPSR_EL1, (uint64_t)cpsr);
     /* V0-V31 */
     for (int i = 0; i < 32; i++) {
         hv_simd_fp_uchar16_t val;
@@ -1119,8 +1132,8 @@ static void handle_thread_info(int first) {
     }
 
     /* Build comma-separated hex thread ID list.
-     * Worst case: MAX_THREADS(64) × 17 chars (16 hex + comma) + 1 prefix + NUL. */
-    char reply[2048];
+     * Worst case: 16 hex digits and a comma per thread, prefix and NUL. */
+    char reply[MAX_THREADS * 17 + 2];
     int pos = 0;
     reply[pos++] = 'm';
 
@@ -1614,6 +1627,7 @@ void gdb_stub_wait_for_attach(void) {
     if (current_thread && current_thread->gdb_regs_dirty)
         restore_vcpu_regs(current_thread);
 
+    if (current_thread) gdb_stub_sync_debug_regs(current_thread->vcpu);
     fprintf(stderr, "hl: GDB attached, starting guest\n");
 }
 

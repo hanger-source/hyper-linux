@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* syscall.c — Linux aarch64 syscall dispatch and core infrastructure for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -35,10 +36,12 @@
 #include "thread.h"
 #include "fd_object.h"
 #include "trace.h"
+#include "file_mmap.h"
 #include "vfs.h"
 #include "device.h"
 #include "audio.h"
 #include "syscall_stats.h"
+#include "gdb_stub.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -219,7 +222,7 @@ int fd_alloc_at(int fd, int type, int host_fd) {
             if (old_type == FD_DIR)
                 old_dir = (DIR *)fd_table[fd].dir;
             else if (old_type == FD_EPOLL || old_type == FD_VIRTUAL_DIR)
-                old_epoll = fd_table[fd].dir;   /* plain free() below */
+                old_epoll = fd_table[fd].dir;
         }
     }
     hl_descriptor_t *old_desc = fd_table[fd].desc;
@@ -241,7 +244,7 @@ int fd_alloc_at(int fd, int type, int host_fd) {
         hl_descriptor_release(old_desc);
     } else if (old_type != FD_CLOSED) {
         if (old_dir)   closedir(old_dir);
-        if (old_epoll) free(old_epoll);
+        if (old_epoll) hl_fd_free_dir(old_type, old_epoll);
         if (old_of) hl_open_file_release(old_of);
         switch (old_type) {
         case FD_EVENTFD:  eventfd_close(fd);  break;
@@ -318,9 +321,17 @@ int fd_to_host(int guest_fd) {
 
 /* ---------- Linux errno translation ---------- */
 
-/* Convert macOS errno to the equivalent Linux errno value.
- * macOS and Linux errno values diverge starting around errno 35.
- * Returns the negative Linux errno for direct use as a syscall return. */
+/* Keep filesystem metadata and kernel-supplied peer credentials in the
+ * same single-user identity view as getuid/getgid. */
+uint32_t host_uid_to_linux(uint32_t uid) {
+    return uid == (uint32_t)getuid() ? 1000 : 65534;
+}
+
+uint32_t host_gid_to_linux(uint32_t gid) {
+    return gid == (uint32_t)getgid() ? 1000 : 65534;
+}
+
+/* Convert macOS errno to negative Linux errno for a syscall return. */
 int64_t linux_errno(void) {
     int e = errno;
 
@@ -848,10 +859,9 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
     int needs_exec = (prot & LINUX_PROT_EXEC) != 0;
     int is_prot_none = (prot == LINUX_PROT_NONE);
 
-    /* We handle all mmap variants. For file-backed MAP_SHARED, we fall
-     * back to MAP_PRIVATE semantics (copy-on-write). All threads share
-     * the same guest_t address space (CLONE_VM semantics), so MAP_SHARED
-     * and MAP_PRIVATE are equivalent within the guest. */
+    int is_shared = (flags & 3) == LINUX_MAP_SHARED;
+    if ((flags & 3) != LINUX_MAP_PRIVATE && !is_shared)
+        return -LINUX_EINVAL;
 
     /* Linux rejects zero-length mmap */
     if (length == 0) return -LINUX_EINVAL;
@@ -868,6 +878,9 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
                    (flags & LINUX_MAP_FIXED_NOREPLACE);
     if (is_fixed && (addr & 4095))
         return -LINUX_EINVAL;
+    if (is_shared && is_fixed &&
+        (addr >= g->mmap_limit || length > g->mmap_limit - addr))
+        return -LINUX_EOPNOTSUPP;
 
     /* MAP_FIXED_NOREPLACE: like MAP_FIXED but fail with -EEXIST if the
      * range overlaps any existing mapping. Used by rosetta to reserve
@@ -960,6 +973,11 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
             }
         }
 
+        if (is_shared)
+            return hl_file_mmap(g, result_off, length, prot, fd,
+                                is_anon ? 0 : (uint64_t)offset, is_anon);
+        int shared_rc = hl_file_munmap(g, result_off, result_off + length);
+        if (shared_rc < 0) return shared_rc;
         /* Remove any existing region coverage in the fixed range */
         guest_region_remove(g, result_off, result_off + length);
 
@@ -1072,6 +1090,10 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
         }
     }
 
+    if (is_shared)
+        return hl_file_mmap(g, result_off, length, prot, fd,
+                            is_anon ? 0 : (uint64_t)offset, is_anon);
+
     /* PROT_NONE mappings (e.g., GHC RTS heap reservation) don't need page
      * table entries or zeroing. The guest sees a translation fault on access,
      * which is the correct behavior for PROT_NONE. The host memory is
@@ -1140,6 +1162,19 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
         ssize_t nr = pread(host_fd, (uint8_t *)g->host_base + result_off,
                            length, offset);
         if (nr < 0) return linux_errno();
+        if (hl_trace_on(HL_TRACE_PROC)) {
+            char host_path[LINUX_PATH_MAX] = "(unavailable)";
+            char guest_path[LINUX_PATH_MAX] = "(unmapped)";
+            (void)fcntl(host_fd, F_GETPATH, host_path);
+            if (hl_vfs_host_to_guest(host_path, guest_path,
+                                     sizeof(guest_path)) != 0)
+                snprintf(guest_path, sizeof(guest_path), "%s", host_path);
+            hl_trace(HL_TRACE_PROC,
+                     "mmap file va=0x%llx len=0x%llx prot=0x%x off=0x%llx path=%s",
+                     (unsigned long long)guest_ipa(g, result_off),
+                     (unsigned long long)length, prot,
+                     (unsigned long long)offset, guest_path);
+        }
     }
 
     /* Record the new region. Normalize flags for tracking. */
@@ -1152,7 +1187,126 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
     return (int64_t)guest_ipa(g, result_off);
 }
 
+/* Locate semantic VMAs using guest-visible addresses, including high-VA
+ * aliases whose backing storage is at a different GPA. Caller holds mmap_lock. */
+static const guest_region_t *madvise_region(const guest_t *g, uint64_t address,
+                                           uint64_t *end) {
+    for (int i = 0; i < g->nregions; i++) {
+        const guest_region_t *region = &g->regions[i];
+        uint64_t start = region->display_va ? region->display_va : region->start;
+        if (!region->display_va) {
+            for (int j = 0; j < g->naliases; j++) {
+                const guest_va_alias_t *alias = &g->va_aliases[j];
+                if (region->start >= alias->gpa_start &&
+                    region->end <= alias->gpa_start + alias->size) {
+                    start = alias->va_start + region->start - alias->gpa_start;
+                    break;
+                }
+            }
+        }
+        uint64_t size = region->end - region->start;
+        if (address >= start && address - start < size) {
+            *end = start + size;
+            if (region->display_end && region->display_end < *end)
+                *end = region->display_end;
+            if (address < *end) return region;
+        }
+    }
+    return NULL;
+}
+
+/* Keep large reservations sparse. Writing zeros to a never-touched
+ * reservation would fault its entire size into RAM and into the guest
+ * snapshot. Only discard blocks belonging to the current guest's private
+ * RAM file. The caller has excluded shared and file-backed guest VMAs. */
+static int64_t discard_private_ram(const guest_t *g, void *bytes, size_t size) {
+    uintptr_t offset = (uintptr_t)bytes - (uintptr_t)g->host_base;
+    if (size < BLOCK_2MB || g->shm_fd < 0 || offset >= g->guest_size ||
+        size > g->guest_size - offset) {
+        memset(bytes, 0, size);
+        return 0;
+    }
+    /* Linux protects 4 KiB ranges independently inside a Darwin page.
+     * Keep the two partial host pages mapped, preserving both neighbours. */
+    size_t mask = (size_t)getpagesize() - 1;
+    size_t head = -offset & mask;
+    size_t tail = (offset + size) & mask;
+    fpunchhole_t hole = {
+        .fp_offset = (off_t)(offset + head),
+        .fp_length = (off_t)(size - head - tail),
+    };
+    if (fcntl(g->shm_fd, F_PUNCHHOLE, &hole) < 0) return linux_errno();
+    if (head) memset(bytes, 0, head);
+    if (tail) memset((uint8_t *)bytes + size - tail, 0, tail);
+    return 0;
+}
+
+static int64_t sys_madvise(guest_t *g, uint64_t address, uint64_t length,
+                            int advice) {
+    /* Linux rejects unsupported advice even when the caller passes length 0.
+     * Access-pattern advice and MADV_FREE may leave resident bytes unchanged;
+     * MADV_DONTNEED must discard private anonymous contents immediately. */
+    if (advice < 0 || (advice > 4 && advice != 8)) return -LINUX_EINVAL;
+    if (address & 4095) return -LINUX_EINVAL;
+    if (!length) return 0;
+    if (length > UINT64_MAX - 4095) return -LINUX_EINVAL;
+    length = (length + 4095) & ~4095ULL;
+    if (address > UINT64_MAX - length) return -LINUX_EINVAL;
+    uint64_t limit = address + length;
+    while (address < limit) {
+        uint64_t end;
+        const guest_region_t *region = madvise_region(g, address, &end);
+        if (!region) return -LINUX_ENOMEM;
+        if (end > limit) end = limit;
+        int shared = (region->flags & 3) == LINUX_MAP_SHARED;
+        int anonymous = (region->flags & LINUX_MAP_ANONYMOUS) ||
+                        !strcmp(region->name, "[heap]") ||
+                        !strcmp(region->name, "[stack]");
+        if (advice == 8 && (!anonymous || shared)) return -LINUX_EINVAL;
+        if (advice == 4 && !shared) {
+            /* Private file mappings need their original backing descriptor
+             * to restore contents. Never pretend to discard them or replace
+             * shared pages with a zeroed private snapshot. */
+            if (!anonymous) return -LINUX_EOPNOTSUPP;
+            while (address < end) {
+                uint64_t available = 0;
+                void *bytes = guest_ptr_avail(g, address, &available);
+                if (!bytes || !available) return -LINUX_ENOMEM;
+                uint64_t chunk = end - address;
+                if (chunk > available) chunk = available;
+                int64_t status = discard_private_ram(g, bytes, (size_t)chunk);
+                if (status) return status;
+                address += chunk;
+            }
+        } else {
+            address = end;
+        }
+    }
+    return 0;
+}
+
 /* ---------- Main dispatch ---------- */
+
+/* These handlers operate on host resources, not on vCPU registers.
+ * Do not include clone/exec/sigreturn/ptrace: they inspect or replace CPU state. */
+static int syscall_can_block(int number, uint64_t arg1) {
+    switch (number) {
+    case SYS_futex: {
+        int op = (int)arg1 & 127;
+        return op == 0 || op == 6 || op == 9 || op == 11 || op == 13;
+    }
+    case SYS_read: case SYS_write: case SYS_readv: case SYS_writev:
+    case SYS_recvfrom: case SYS_recvmsg: case SYS_recvmmsg:
+    case SYS_sendto: case SYS_sendmsg: case SYS_sendmmsg:
+    case SYS_accept: case SYS_accept4: case SYS_connect:
+    case SYS_ppoll: case SYS_pselect6: case SYS_epoll_pwait:
+    case SYS_nanosleep: case SYS_clock_nanosleep:
+    case SYS_wait4: case SYS_waitid:
+        return 1;
+    default:
+        return 0;
+    }
+}
 
 int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
     uint64_t x0, x1, x2, x3, x4, x5, x8;
@@ -1181,6 +1335,8 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
 
     int64_t result = 0;
     int should_exit = 0;
+    int suspended = !g->is_rosetta && !gdb_stub_is_active() &&
+        syscall_can_block((int)x8, x1) && thread_suspend_vcpu();
 
     switch ((int)x8) {
     /* ---- Tier 1: assembly hello world ---- */
@@ -1295,6 +1451,11 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
             break;
         }
         pthread_mutex_lock(&mmap_lock);
+        result = hl_file_munmap(g, unmap_addr, unmap_addr + unmap_len);
+        if (result < 0) {
+            pthread_mutex_unlock(&mmap_lock);
+            break;
+        }
 
         if (unmap_addr > GUEST_USER_VA_MAX && g->kbuf_base) {
             /* Kernel VA (TTBR1 kbuf): zero the backing memory and
@@ -1420,6 +1581,12 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
             break;
         }
         pthread_mutex_lock(&mmap_lock);
+        result = hl_file_mprotect(g, mprot_addr, mprot_addr + mprot_len,
+                                  mprot_prot);
+        if (result < 0) {
+            pthread_mutex_unlock(&mmap_lock);
+            break;
+        }
 
         if (mprot_addr > GUEST_USER_VA_MAX && g->kbuf_base) {
             /* Kbuf (TTBR1 kernel VA): update page permissions via
@@ -1526,6 +1693,12 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         break;
 
     /* ---- Identity and info syscalls ---- */
+    case SYS_capget:
+        result = sys_capget(g, x0, x1);
+        break;
+    case SYS_capset:
+        result = sys_capset(g, x0, x1);
+        break;
     case SYS_getuid:
     case SYS_geteuid:
     case SYS_getgid:
@@ -1548,7 +1721,22 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         result = (int64_t)umask((mode_t)x0);
         break;
     case SYS_madvise:
-        result = 0;  /* Stub: ignore memory advice */
+        if (hl_trace_on(HL_TRACE_SYS)) {
+            static _Thread_local unsigned int advice_calls;
+            unsigned int count = ++advice_calls;
+            if (count <= 32 || !(count & (count - 1))) {
+                pthread_mutex_lock(&mmap_lock);
+                const guest_region_t *region = guest_region_find(g, x0);
+                hl_trace(HL_TRACE_SYS,
+                         "madvise addr=0x%llx len=0x%llx advice=%d region_flags=0x%x calls=%u",
+                         (unsigned long long)x0, (unsigned long long)x1,
+                         (int)x2, region ? region->flags : 0, count);
+                pthread_mutex_unlock(&mmap_lock);
+            }
+        }
+        pthread_mutex_lock(&mmap_lock);
+        result = sys_madvise(g, x0, x1, (int)x2);
+        pthread_mutex_unlock(&mmap_lock);
         break;
 
     /* ---- Networking ---- */
@@ -1689,7 +1877,22 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         break;
     case SYS_prctl:
         switch ((int)x0) {
-        case LINUX_PR_SET_NAME:
+        case LINUX_PR_SET_NAME: {
+            if (hl_trace_on(HL_TRACE_PROC)) {
+                char name[16];
+                if (guest_read(g, x1, name, sizeof(name)) == 0) {
+                    uint64_t host_tid = 0;
+                    pthread_threadid_np(NULL, &host_tid);
+                    name[sizeof(name) - 1] = '\0';
+                    hl_trace(HL_TRACE_PROC,
+                             "thread name=%s guest_tid=%lld host_tid=%llu",
+                             name, (long long)(current_thread ? current_thread->guest_tid : 0),
+                             (unsigned long long)host_tid);
+                }
+            }
+            result = 0;
+            break;
+        }
         case LINUX_PR_GET_NAME:
             result = 0;  /* Stub: thread naming (no real effect) */
             break;
@@ -2270,6 +2473,15 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         result = -LINUX_EPERM;  /* Pretend we lack permission */
         break;
     case SYS_memfd_create: {
+        unsigned int flags = (unsigned int)x1;
+        /* Linux probes use invalid flags to distinguish support from ENOSYS. */
+        unsigned int valid_flags = 0x1fU;
+        if (flags & 4U)  /* MFD_HUGETLB permits a huge-page size encoding. */
+            valid_flags |= 0xfc000000U;
+        if ((flags & ~valid_flags) || (flags & 0x18U) == 0x18U) {
+            result = -LINUX_EINVAL;
+            break;
+        }
         /* Emulate with a temp file */
         char template[] = "/tmp/hl-memfd-XXXXXX";
         int fd = mkstemp(template);
@@ -2288,9 +2500,9 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         result = 0;  /* Stub: pretend success */
         break;
     case SYS_msync: {
-        /* Passthrough to host msync — but we don't have real mmap,
-         * so just return success */
-        result = 0;
+        pthread_mutex_lock(&mmap_lock);
+        result = hl_file_msync(g, x0, x1, (int)x2);
+        pthread_mutex_unlock(&mmap_lock);
         break;
     }
     case SYS_mincore:
@@ -2347,6 +2559,14 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         break;
     }
 
+    if (suspended) {
+        if (!thread_resume_vcpu()) {
+            *exit_code = atomic_load(&exit_group_code);
+            return 1;
+        }
+        vcpu = current_thread->vcpu;
+    }
+
     if (syscall_stats_enabled()) {
         if ((int)x8 == SYS_close && (int)x0 >= 0)
             syscall_stats_clear_fd((int)x0);
@@ -2364,6 +2584,52 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
     }
 
     if (!should_exit) {
+        if (hl_trace_on(HL_TRACE_FD) &&
+            (x8 == SYS_read || x8 == SYS_write ||
+             x8 == SYS_readv || x8 == SYS_writev) && x0 < FD_TABLE_SIZE &&
+            (fd_table[x0].type == FD_EVENTFD ||
+             fd_table[x0].type == FD_TIMERFD)) {
+            static _Thread_local unsigned int notify_calls[4][FD_TABLE_SIZE];
+            unsigned int operation = x8 == SYS_read ? 0 :
+                                     x8 == SYS_write ? 1 :
+                                     x8 == SYS_readv ? 2 : 3;
+            unsigned int calls = ++notify_calls[operation][x0];
+            if (calls <= 8 || !(calls & (calls - 1)) ||
+                (result < 0 && result != -LINUX_EAGAIN &&
+                 result != -LINUX_EINTR))
+                hl_trace(HL_TRACE_FD,
+                         "guest_pid=%lld guest_tid=%lld notify %s "
+                         "gfd=%d kind=%d result=%lld calls=%u",
+                         (long long)proc_get_pid(),
+                         (long long)(current_thread ? current_thread->guest_tid : 0),
+                         x8 == SYS_read ? "read" :
+                         x8 == SYS_readv ? "readv" :
+                         x8 == SYS_writev ? "writev" : "write", (int)x0,
+                         fd_table[x0].type, (long long)result, calls);
+        }
+        if (hl_trace_on(HL_TRACE_FD) &&
+            (x8 == SYS_sendmsg || x8 == SYS_recvmsg) &&
+            result != -LINUX_EAGAIN && result != -LINUX_EINTR) {
+            hl_trace(HL_TRACE_FD, "guest_pid=%lld %s gfd=%d result=%lld",
+                     (long long)proc_get_pid(),
+                     x8 == SYS_sendmsg ? "sendmsg" : "recvmsg",
+                     (int)x0, (long long)result);
+        }
+        if (hl_trace_on(HL_TRACE_ABI) && result < 0 && result > -4096 &&
+            result != -LINUX_EAGAIN && result != -LINUX_EINTR &&
+            result != -LINUX_ENOENT) {
+            uint64_t pc = 0;
+            hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &pc);
+            hl_trace(HL_TRACE_ABI,
+                     "guest_pid=%lld guest_tid=%lld nr=%llu result=%lld "
+                     "x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx pc=0x%llx",
+                     (long long)proc_get_pid(),
+                     (long long)(current_thread ? current_thread->guest_tid : 0),
+                     (unsigned long long)x8, (long long)result,
+                     (unsigned long long)x0, (unsigned long long)x1,
+                     (unsigned long long)x2, (unsigned long long)x3,
+                     (unsigned long long)pc);
+        }
         /* Verbose: log syscall return value and file paths */
         if (verbose) {
             fprintf(stderr, "hl:   → %lld (0x%llx)\n",

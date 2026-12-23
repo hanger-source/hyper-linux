@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* guest.h — Guest memory management for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -163,6 +164,10 @@ typedef struct {
  * (many interleaved guard pages, file-backed mappings, etc.). */
 #define GUEST_MAX_REGIONS 4096
 
+/* Guest-visible concurrency for native Linux thread pools. Independent
+ * of the number of transient HVF vCPUs used to run guest threads. */
+#define GUEST_CPU_COUNT 4
+
 /* Preannounced regions appear in /proc/self/maps but NOT in the main
  * regions[] array. Used in rosetta mode to advertise x86_64 binary LOAD
  * segments before rosetta maps them via MAP_FIXED_NOREPLACE. Rosetta reads
@@ -193,6 +198,7 @@ typedef struct {
 
 /* ---------- Guest state ---------- */
 typedef struct guest {
+    struct hl_file_map *file_maps; /* Owned MAP_SHARED file views. */
     void       *host_base;    /* Host pointer to allocated guest memory */
     int         shm_fd;       /* File fd backing host_base for COW fork (-1 if MAP_ANON) */
     uint64_t    guest_size;   /* Total size (determined by IPA capacity) */
@@ -266,13 +272,12 @@ static inline uint64_t guest_ipa(const guest_t *g, uint64_t offset) {
  * Returns 0 on success, -1 on failure. */
 int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta);
 
-/* Initialize guest from a POSIX shared memory fd (COW fork path).
- * Maps shm_fd MAP_PRIVATE (copy-on-write), creates HVF VM, maps to
- * hypervisor. The child gets an instant COW snapshot of parent's guest
- * memory without copying. shm_fd is closed after mapping.
+/* Initialize guest from a memory backing fd. Ordinary fork receives an
+ * independent file snapshot; vfork shares the parent's file until exec or exit.
+ * Both use MAP_SHARED and retain the backing fd in g for subsequent forks.
  * Returns 0 on success, -1 on failure. */
 int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
-                         uint32_t ipa_bits);
+                         uint32_t ipa_bits, int shared);
 
 /* Register a VA alias for a non-identity-mapped region. Allows syscall
  * handlers (guest_ptr/read/write) to resolve high virtual addresses
@@ -358,6 +363,10 @@ int guest_invalidate_ptes(guest_t *g, uint64_t start, uint64_t end);
  * perms is a MEM_PERM_R/W/X combination. Sets g->need_tlbi = 1.
  * Returns 0 on success, -1 on failure. */
 int guest_update_perms(guest_t *g, uint64_t start, uint64_t end, int perms);
+/* Replace 4KB translations, including non-identity backing. perms=0 leaves
+ * invalid descriptors with the desired IPA retained for later mprotect. */
+int guest_remap_pages(guest_t *g, uint64_t start, uint64_t end,
+                      uint64_t ipa, int perms);
 
 /* Kernel VA (TTBR1) W^X support: split a 2MB block and update permissions
  * for pages in the kernel buffer region. Used by the HVC #9 handler when

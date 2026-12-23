@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* syscall_poll.c — Poll/select/epoll syscall handlers for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -13,6 +14,9 @@
 #include "syscall_proc.h"  /* exit_group_requested */
 #include "futex.h"         /* futex_interrupt_consume */
 #include "guest.h"
+#include "syscall_net.h"
+#include "trace.h"
+#include "thread.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +29,7 @@
 #include <time.h>
 #include <sys/event.h>
 #include <poll.h>
+#include <libproc.h>
 
 /* Global wakeup pipe: write end signals exit_group/futex_interrupt to
  * threads blocked in host poll/select/kevent. The read end is added to
@@ -113,6 +118,24 @@ static void poll_spin_note(int productive) {
 }
 
 /* ---------- polling/select ---------- */
+
+/* Darwin can report just POLLHUP on a failed nonblocking TCP connect.
+ * Linux tcp_poll also exposes completed reads/writes and a pending error.
+ * Take a snapshot only on hangup: getsockopt(SO_ERROR) would consume the
+ * error that the application must be able to retrieve after poll. */
+static uint16_t tcp_hangup_events(int fd, uint16_t requested) {
+    enum { LINUX_POLLWRNORM = 0x100, LINUX_POLLRDHUP = 0x2000 };
+    struct socket_fdinfo info;
+    int n = proc_pidfdinfo(getpid(), fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info));
+    if (n != (int)sizeof(info) || info.psi.soi_kind != SOCKINFO_TCP)
+        return 0;
+    uint16_t extra = info.psi.soi_error ? POLLERR : 0;
+    if (info.psi.soi_state & SOI_S_CANTSENDMORE)
+        extra |= requested & (POLLOUT | LINUX_POLLWRNORM);
+    if (info.psi.soi_state & SOI_S_CANTRCVMORE)
+        extra |= requested & (POLLIN | POLLRDNORM | LINUX_POLLRDHUP);
+    return extra;
+}
 
 int64_t sys_ppoll(guest_t *g, uint64_t fds_gva, uint32_t nfds,
                   uint64_t timeout_gva, uint64_t sigmask_gva) {
@@ -236,6 +259,27 @@ int64_t sys_ppoll(guest_t *g, uint64_t fds_gva, uint32_t nfds,
     else if (timeout_ms < 0)
         host_timeout = added_wakeup ? -1 : 200; /* fallback if no wake pipe */
 
+    int trace_wait = 0;
+    struct timespec wait_start = {0};
+    if (hl_trace_on(HL_TRACE_FD) && current_thread &&
+        current_thread->guest_tid == proc_get_pid()) {
+        static _Thread_local int64_t last_wait_trace;
+        clock_gettime(CLOCK_MONOTONIC, &wait_start);
+        int64_t now = wait_start.tv_sec * 1000000000LL + wait_start.tv_nsec;
+        trace_wait = !last_wait_trace || now - last_wait_trace >= 5000000000LL;
+        if (trace_wait) {
+            last_wait_trace = now;
+            hl_trace(HL_TRACE_FD,
+                     "guest_pid=%lld main ppoll enter nfds=%u timeout_ms=%d",
+                     (long long)proc_get_pid(), nfds, host_timeout);
+            for (uint32_t i = 0; i < nfds && i < 8; i++)
+                hl_trace(HL_TRACE_FD,
+                         "guest_pid=%lld main ppoll watch gfd=%d hfd=%d events=0x%x",
+                         (long long)proc_get_pid(), guest_fds[i].fd,
+                         host_fds[i].fd, host_fds[i].events);
+        }
+    }
+
     /* Sample before blocking: only a change while we were parked counts. */
     uint64_t irq_epoch = futex_interrupt_epoch();
     /* A wake that leaves nothing for the guest must surface as EINTR, not
@@ -278,6 +322,16 @@ int64_t sys_ppoll(guest_t *g, uint64_t fds_gva, uint32_t nfds,
 
     int saved_errno = errno;
     if (added_wakeup) atomic_fetch_sub(&poll_waiters, 1);
+    if (trace_wait) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t elapsed = (now.tv_sec - wait_start.tv_sec) * 1000 +
+                         (now.tv_nsec - wait_start.tv_nsec) / 1000000;
+        hl_trace(HL_TRACE_FD,
+                 "guest_pid=%lld main ppoll leave result=%d errno=%d elapsed_ms=%lld",
+                 (long long)proc_get_pid(), ret, ret < 0 ? saved_errno : 0,
+                 (long long)elapsed);
+    }
 
     if (pure_wake) {
         if (mask_installed) signal_restore_blocked(saved_mask);
@@ -300,7 +354,17 @@ int64_t sys_ppoll(guest_t *g, uint64_t fds_gva, uint32_t nfds,
             continue;
         }
         uint16_t rev = host_fds[i].revents;
+        if (rev & POLLHUP)
+            rev |= tcp_hangup_events(host_fds[i].fd, guest_fds[i].events);
         guest_fds[i].revents = rev;
+        if (hl_trace_on(HL_TRACE_NET) &&
+            (host_fds[i].events & POLLOUT)) {
+            char operation[80];
+            snprintf(operation, sizeof(operation),
+                     "ppoll gfd=%d requested=0x%x ready=0x%x",
+                     guest_fds[i].fd, host_fds[i].events, rev);
+            hl_trace_socket_io(host_fds[i].fd, operation, ret);
+        }
         if (rev != 0)
             ready_count++;
     }
@@ -537,6 +601,15 @@ int64_t sys_pselect6(guest_t *g, int nfds, uint64_t readfds_gva,
                 wbits[i / 64] |= (1ULL << (i % 64));
             if (exceptfds_gva && FD_ISSET(host_fd, &except_set))
                 ebits[i / 64] |= (1ULL << (i % 64));
+            if (hl_trace_on(HL_TRACE_NET) &&
+                FD_ISSET(host_fd, &saved_write)) {
+                char operation[80];
+                snprintf(operation, sizeof(operation),
+                         "pselect gfd=%d write_ready=%d except_ready=%d",
+                         i, !!FD_ISSET(host_fd, &write_set),
+                         !!FD_ISSET(host_fd, &except_set));
+                hl_trace_socket_io(host_fd, operation, ret);
+            }
         }
         int bytes = ((nfds + 63) / 64) * 8;
         if (readfds_gva && guest_write(g, readfds_gva, rbits, bytes) < 0)
@@ -736,6 +809,15 @@ int64_t sys_epoll_ctl(guest_t *g, int epfd, int op, int fd,
     reg->active = 1;
     reg->oneshot_armed = 0;
 
+    hl_trace(HL_TRACE_FD, "epoll_ctl epfd=%d gfd=%d kind=%d op=%d events=0x%x",
+             epfd, fd, fd_table[fd].type, op, ev.events);
+    if (hl_trace_on(HL_TRACE_NET)) {
+        char operation[80];
+        snprintf(operation, sizeof(operation),
+                 "epoll_ctl epfd=%d gfd=%d op=%d events=0x%x",
+                 epfd, fd, op, ev.events);
+        hl_trace_socket_io(host_fd, operation, 0);
+    }
     return 0;
 }
 
@@ -994,6 +1076,27 @@ int64_t sys_epoll_pwait(guest_t *g, int epfd, uint64_t events_gva,
 
     /* Write results to guest */
     if (nout > 0) {
+        if (hl_trace_on(HL_TRACE_FD)) {
+            static _Thread_local unsigned int ready_calls[FD_TABLE_SIZE];
+            for (int i = 0; i < nout; i++) {
+                int fd = out_gfds[i];
+                if (fd < 0 || fd >= FD_TABLE_SIZE) continue;
+                unsigned int calls = ++ready_calls[fd];
+                if (calls <= 8 || !(calls & (calls - 1)))
+                    hl_trace(HL_TRACE_FD,
+                             "epoll_wait epfd=%d gfd=%d kind=%d ready=0x%x calls=%u",
+                             epfd, fd, fd_table[fd].type, out[i].events, calls);
+            }
+        }
+        if (hl_trace_on(HL_TRACE_NET)) {
+            for (int i = 0; i < nout; i++) {
+                char operation[80];
+                snprintf(operation, sizeof(operation),
+                         "epoll_wait epfd=%d gfd=%d ready=0x%x",
+                         epfd, out_gfds[i], out[i].events);
+                hl_trace_socket_io(fd_to_host(out_gfds[i]), operation, nout);
+            }
+        }
         if (guest_write(g, events_gva, out, nout * sizeof(linux_epoll_event_t)) < 0)
             return -LINUX_EFAULT;
     }

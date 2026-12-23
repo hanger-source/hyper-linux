@@ -1,10 +1,11 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* trace.h — Category-based tracing for hl (fs/fd/dev/audio/proc/fork)
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Categories are off by default. Enable via
- * HL_TRACE=fs,fd,dev,audio,proc,fork,sys or --trace=fs,audio.
+ * HL_TRACE=fs,fd,dev,audio,proc,fork,sys,net,abi or --trace=fs,audio.
  * Category `sys` turns on syscall volume stats (HL_SYSCALL_STATS).
  * Unknown categories produce a clear error.
  */
@@ -24,7 +25,9 @@
 #define HL_TRACE_PROC   (1u << 4)
 #define HL_TRACE_FORK   (1u << 5)
 #define HL_TRACE_SYS    (1u << 6)  /* enables syscall volume stats (see syscall_stats) */
-#define HL_TRACE_ALL    0x7Fu
+#define HL_TRACE_NET    (1u << 7)
+#define HL_TRACE_ABI    (1u << 8)  /* syscall errors except ordinary retry/missing file */
+#define HL_TRACE_ALL    0x1FFu
 
 /* Global mask; 0 means tracing off. */
 extern uint32_t hl_trace_mask;

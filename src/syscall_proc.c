@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* syscall_proc.c — Process state and management for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -19,6 +20,8 @@
 #include "futex.h"
 #include "gdb_stub.h"
 #include "syscall_poll.h"
+#include "trace.h"
+#include "seqpacket.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -27,13 +30,16 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <sys/resource.h>       /* struct rusage, for wait4 rusage population */
 #include <sys/sysctl.h>
+#include <dispatch/dispatch.h>
 
 /* ---------- Process state ---------- */
 
@@ -65,8 +71,18 @@ static _Atomic uint64_t wxcount_to_rw = 0;  /* RX→RW (write fault) */
 static _Atomic uint64_t sysreg_write_count = 0;  /* EC=0x18 Dir=0 (DC CVAU, IC IVAU, etc.) */
 
 /* Process table for tracking fork children */
-static proc_entry_t proc_table[PROC_TABLE_SIZE];
-static int64_t next_guest_pid = 2;
+typedef struct {
+    int reserved, active, exited;
+    pid_t host_pid;
+    int64_t guest_pid;
+    int status;
+    struct rusage usage;
+} proc_entry_t;
+static proc_entry_t *proc_table;
+static int proc_capacity;
+static _Atomic uint32_t *next_guest_pid;
+static int pid_allocator_fd = -1;
+static size_t pid_allocator_size;
 static pthread_mutex_t pid_lock = PTHREAD_MUTEX_INITIALIZER; /* Lock order: 6 */
 static pthread_cond_t  pid_cond = PTHREAD_COND_INITIALIZER;  /* Signaled on child exit */
 
@@ -142,7 +158,87 @@ static void log_fault_region(const char *prefix, const guest_t *g,
             (unsigned long long)(addr - start + region->offset));
 }
 
+/* Correlate an EL0 abort with the executable mappings already reported by
+ * the proc trace. Only walk the current stack's frame records. Never log
+ * stack contents or argument registers as part of this trace. */
+static void trace_abort_sites(const guest_t *g, uint64_t pc, uint64_t lr,
+                              uint64_t fp, uint64_t sp, uint64_t far,
+                              uint64_t esr, const char *code) {
+    if (!hl_trace_on(HL_TRACE_PROC)) return;
+    uint64_t sites[14] = {pc, lr};
+    size_t count = 2;
+    char text[640] = {0};
+    size_t used = 0;
+    pthread_mutex_lock(&mmap_lock);
+    const guest_region_t *stack = find_display_region(g, sp, NULL);
+    const guest_region_t *area = find_display_region(g, far, NULL);
+    const char *target = far < 4096 ? "low" : far > UINT64_MAX - 4096 ? "negative" :
+        !area ? "unmapped" : !area->prot ? "guard" : area == stack ? "stack" :
+        (area->flags & LINUX_MAP_SHARED) ? "shared" :
+        (area->flags & LINUX_MAP_ANONYMOUS) ? "anonymous" : "file";
+    int regions = g->nregions;
+    if (stack && (stack->prot & LINUX_PROT_READ) &&
+        (stack->flags & LINUX_MAP_ANONYMOUS) && !(stack->flags & LINUX_MAP_SHARED)) {
+        while (count < sizeof(sites) / sizeof(sites[0]) && fp >= sp &&
+               fp - sp < STACK_SIZE && !(fp & 15) &&
+               find_display_region(g, fp, NULL) == stack) {
+            uint64_t frame[2];
+            if (guest_read(g, fp, frame, sizeof(frame)) < 0) break;
+            if (frame[1] && frame[1] != sites[count - 1])
+                sites[count++] = frame[1];
+            if (frame[0] <= fp) break;
+            fp = frame[0];
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t start;
+        const guest_region_t *r = find_display_region(g, sites[i], &start);
+        if (!r || !(r->prot & LINUX_PROT_EXEC)) {
+            if (i == 0) text[used++] = '?';
+            continue;
+        }
+        uint64_t off = sites[i] - start + r->offset;
+        int n = snprintf(text + used, sizeof(text) - used, "%s%llx:%llx",
+                         used ? "," : "", (unsigned long long)sites[i],
+                         (unsigned long long)off);
+        if (n < 0 || (size_t)n >= sizeof(text) - used) break;
+        used += (size_t)n;
+    }
+    pthread_mutex_unlock(&mmap_lock);
+    const char *access = ((esr >> 26) & 63) == 0x20 ? "execute" :
+                         (esr & 64) ? "write" : "read";
+    hl_trace(HL_TRACE_PROC, "abort guest_tid=%lld code=%s access=%s target=%s "
+             "threads=%d regions=%d sites=%s",
+             (long long)(current_thread ? current_thread->guest_tid : 0),
+             code, access, target, thread_active_count(), regions, text);
+}
+
 /* ---------- Rosetta memory dump for debugging ---------- */
+
+static void trace_trap_frames(hv_vcpu_t vcpu, guest_t *g, uint64_t pc) {
+    if (!hl_trace_on(HL_TRACE_PROC)) return;
+    uint64_t fp = 0, sp = 0;
+    hv_vcpu_get_reg(vcpu, HV_REG_FP, &fp);
+    hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, &sp);
+    hl_trace(HL_TRACE_PROC, "trap pc=0x%llx sp=0x%llx fp=0x%llx",
+             (unsigned long long)pc, (unsigned long long)sp,
+             (unsigned long long)fp);
+    for (int i = 0; i <= 30; i++) {
+        uint64_t value = 0;
+        hv_vcpu_get_reg(vcpu, (hv_reg_t)(HV_REG_X0 + i), &value);
+        hl_trace(HL_TRACE_PROC, "trap x%d=0x%llx",
+                 i, (unsigned long long)value);
+    }
+    for (int depth = 0; depth < 16 && fp && !(fp & 15); depth++) {
+        uint64_t frame[2];
+        if (guest_read(g, fp, frame, sizeof(frame)) < 0) break;
+        hl_trace(HL_TRACE_PROC, "trap frame%d fp=0x%llx lr=0x%llx",
+                 depth, (unsigned long long)fp,
+                 (unsigned long long)frame[1]);
+        if (frame[0] <= fp || frame[0] - fp > 1024 * 1024) break;
+        fp = frame[0];
+    }
+}
 
 /* Dump guest memory regions to files for post-mortem analysis.
  * Called when rosetta's JIT assertion fires (BRK → SIG_DFL SIGTRAP).
@@ -152,7 +248,7 @@ static void log_fault_region(const char *prefix, const guest_t *g,
  *   /tmp/hl-dump-XXXX-XXXX.bin — binary dumps of each region
  */
 static void dump_rosetta_state(hv_vcpu_t vcpu, guest_t *g) {
-    fprintf(stderr, "hl: === ROSETTA STATE DUMP ===\n");
+    fprintf(stderr, "hl: === GUEST SIGTRAP STATE DUMP ===\n");
 
     /* 1. Dump all vCPU registers */
     FILE *rf = fopen("/tmp/hl-dump-regs.txt", "w");
@@ -174,6 +270,12 @@ static void dump_rosetta_state(hv_vcpu_t vcpu, guest_t *g) {
         fprintf(rf, "CPSR= 0x%016llx\n", (unsigned long long)cpsr);
         fclose(rf);
         fprintf(stderr, "hl: dumped registers → /tmp/hl-dump-regs.txt\n");
+    }
+
+    const char *skip_memory = getenv("HL_SKIP_TRAP_MEMORY");
+    if (skip_memory && strcmp(skip_memory, "1") == 0) {
+        fprintf(stderr, "hl: memory dump disabled by HL_SKIP_TRAP_MEMORY\n");
+        return;
     }
 
     /* 2. Dump region listing + binary data */
@@ -266,9 +368,8 @@ static void dump_rosetta_state(hv_vcpu_t vcpu, guest_t *g) {
 
 void proc_init(void) {
     guest_pid = 1;
+    hl_seqpacket_set_identity(1, 1000, 1000);
     parent_pid = 0;
-    next_guest_pid = 2;
-    memset(proc_table, 0, sizeof(proc_table));
     thread_init();
     futex_init();
 }
@@ -279,6 +380,22 @@ int64_t proc_get_pid(void) {
 
 int64_t proc_get_ppid(void) {
     return parent_pid;
+}
+
+int32_t proc_peer_pid(pid_t host_pid) {
+    if (host_pid == getpid()) return (int32_t)guest_pid;
+    if (parent_pid > 0 && host_pid == getppid()) return (int32_t)parent_pid;
+    int32_t result = 0;
+    pthread_mutex_lock(&pid_lock);
+    for (int i = 0; i < proc_capacity; i++) {
+        if (proc_table[i].active && !proc_table[i].exited &&
+            proc_table[i].host_pid == host_pid) {
+            result = (int32_t)proc_table[i].guest_pid;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&pid_lock);
+    return result;
 }
 
 void proc_set_shim(const unsigned char *blob, unsigned int len) {
@@ -371,87 +488,196 @@ const char *proc_get_sysroot(void) {
 
 void proc_set_identity(int64_t pid, int64_t ppid) {
     guest_pid = pid;
+    hl_seqpacket_set_identity((int32_t)pid, 1000, 1000);
     parent_pid = ppid;
 }
 
 int64_t proc_alloc_pid(void) {
     pthread_mutex_lock(&pid_lock);
-    int64_t pid = next_guest_pid++;
+    if (!next_guest_pid) {
+        char temp[LINUX_PATH_MAX];
+        size_t len = confstr(_CS_DARWIN_USER_TEMP_DIR, temp, sizeof(temp));
+        const char name[] = "hl-pids-XXXXXX";
+        if (!len || len > sizeof(temp) ||
+            len - 1 + sizeof(name) > sizeof(temp)) {
+            pthread_mutex_unlock(&pid_lock);
+            errno = ENOMEM;
+            return -1;
+        }
+        memcpy(temp + len - 1, name, sizeof(name));
+        int fd = mkstemp(temp);
+        if (fd < 0) {
+            pthread_mutex_unlock(&pid_lock);
+            return -1;
+        }
+        unlink(temp);
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        size_t size = (size_t)getpagesize();
+        void *state = MAP_FAILED;
+        if (ftruncate(fd, (off_t)size) == 0)
+            state = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (state == MAP_FAILED) {
+            int error = errno;
+            close(fd);
+            pthread_mutex_unlock(&pid_lock);
+            errno = error;
+            return -1;
+        }
+        next_guest_pid = state;
+        pid_allocator_fd = fd;
+        pid_allocator_size = size;
+        atomic_init(next_guest_pid, 2);
+    }
+    /* Shared across every host process in the guest family, including exec. */
+    uint32_t pid = atomic_load(next_guest_pid);
+    while (pid < INT32_MAX &&
+           !atomic_compare_exchange_weak(next_guest_pid, &pid, pid + 1)) {}
     pthread_mutex_unlock(&pid_lock);
+    if (pid >= INT32_MAX) { errno = EAGAIN; return -1; }
     return pid;
 }
 
-/* Try to reap exited children from the process table. Calls waitpid
- * with WNOHANG on each active entry; entries whose host process has
- * exited are freed. Returns the number of slots reclaimed. */
-static int proc_reap_finished(void) {
-    int reaped = 0;
-    for (int i = 0; i < PROC_TABLE_SIZE; i++) {
-        if (!proc_table[i].active) continue;
-        if (proc_table[i].exited) {
-            /* Already marked exited but never waited — free the slot */
-            proc_table[i].active = 0;
-            reaped++;
-            continue;
-        }
-        int status;
-        pid_t ret = waitpid(proc_table[i].host_pid, &status, WNOHANG);
-        if (ret > 0) {
-            /* Child exited — free the slot */
-            proc_table[i].active = 0;
-            reaped++;
-        }
-    }
-    return reaped;
+int proc_pid_allocator_export(void) {
+    return fcntl(pid_allocator_fd, F_DUPFD_CLOEXEC, 0);
 }
 
-int proc_register_child(pid_t host_pid, int64_t guest_pid_val) {
-    pthread_mutex_lock(&pid_lock);
-    for (int i = 0; i < PROC_TABLE_SIZE; i++) {
-        if (!proc_table[i].active) {
-            proc_table[i].active = 1;
-            proc_table[i].host_pid = host_pid;
-            proc_table[i].guest_pid = guest_pid_val;
-            proc_table[i].exited = 0;
-            proc_table[i].exit_status = 0;
-            pthread_mutex_unlock(&pid_lock);
-            return 0;
-        }
+int proc_pid_allocator_import(int fd) {
+    struct stat st;
+    size_t size = (size_t)getpagesize();
+    if (fstat(fd, &st) < 0 || st.st_size != (off_t)size) {
+        close(fd);
+        errno = EINVAL;
+        return -1;
     }
-
-    /* Table full — try reaping exited children, then retry */
-    if (proc_reap_finished() > 0) {
-        for (int i = 0; i < PROC_TABLE_SIZE; i++) {
-            if (!proc_table[i].active) {
-                proc_table[i].active = 1;
-                proc_table[i].host_pid = host_pid;
-                proc_table[i].guest_pid = guest_pid_val;
-                proc_table[i].exited = 0;
-                proc_table[i].exit_status = 0;
-                pthread_mutex_unlock(&pid_lock);
-                return 0;
-            }
-        }
-    }
-    pthread_mutex_unlock(&pid_lock);
-
-    fprintf(stderr, "hl: process table full (%d slots), child PID %lld dropped\n",
-            PROC_TABLE_SIZE, (long long)guest_pid_val);
-    return -1;
+    void *state = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (state == MAP_FAILED) { close(fd); return -1; }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (next_guest_pid) munmap(next_guest_pid, pid_allocator_size);
+    if (pid_allocator_fd >= 0) close(pid_allocator_fd);
+    next_guest_pid = state;
+    pid_allocator_fd = fd;
+    pid_allocator_size = size;
+    return 0;
 }
 
-void proc_mark_child_exited(pid_t host_pid, int status) {
-    pthread_mutex_lock(&pid_lock);
-    for (int i = 0; i < PROC_TABLE_SIZE; i++) {
-        if (proc_table[i].active && proc_table[i].host_pid == host_pid) {
-            proc_table[i].exited = 1;
-            proc_table[i].exit_status = status;
-            pthread_cond_broadcast(&pid_cond);
-            pthread_mutex_unlock(&pid_lock);
-            return;
-        }
+/* Host reaping must not consume the guest's wait status. Some guests
+ * only enter wait after receiving SIGCHLD. */
+static linux_siginfo_t child_info(const proc_entry_t *p) {
+    linux_siginfo_t info = {
+        .si_signo = LINUX_SIGCHLD, .si_pid = (int32_t)p->guest_pid, .si_uid = 1000,
+    };
+    if (WIFEXITED(p->status)) {
+        info.si_code = 1; /* CLD_EXITED */
+        info.si_status = WEXITSTATUS(p->status);
+    } else if (WIFSIGNALED(p->status)) {
+        info.si_code = WCOREDUMP(p->status) ? 3 : 2; /* CLD_DUMPED / CLD_KILLED */
+        info.si_status = WTERMSIG(p->status);
+    } else if (WIFSTOPPED(p->status)) {
+        info.si_code = 5; /* CLD_STOPPED */
+        info.si_status = WSTOPSIG(p->status);
+    } else {
+        info.si_code = 6; /* CLD_CONTINUED */
+        info.si_status = LINUX_SIGCONT;
     }
+    return info;
+}
+
+/* pid_lock serializes the only host wait4 with guest consumption.
+ * Acquire sig_lock and interrupt vCPUs only outside pid_lock. */
+static int poll_child(proc_entry_t *p, int options, int autoreap,
+                      linux_siginfo_t *notice) {
+    if (p->exited) return 1;
+    pid_t result;
+    do {
+        result = wait4(p->host_pid, &p->status, options | WNOHANG, &p->usage);
+    } while (result < 0 && errno == EINTR);
+    if (!result) return 0;
+    if (result < 0) {
+        if (errno == ECHILD) p->active = 0;
+        return -1;
+    }
+    if (WIFEXITED(p->status) || WIFSIGNALED(p->status)) {
+        p->exited = 1;
+        /* Standard signals coalesce. Each waitable result is retained. */
+        if (!notice->si_pid) *notice = child_info(p);
+        if (autoreap) p->active = 0;
+        pthread_cond_broadcast(&pid_cond);
+    }
+    return p->active;
+}
+
+static void collect_children(void *unused) {
+    (void)unused;
+    int autoreap = signal_child_autoreap();
+    linux_siginfo_t notice = {0};
+    pthread_mutex_lock(&pid_lock);
+    for (int i = 0; i < proc_capacity; ++i) {
+        proc_entry_t *p = &proc_table[i];
+        if (p->active && !p->exited) poll_child(p, 0, autoreap, &notice);
+    }
+    /* A waiter may also have requested stop or continue notifications. */
+    pthread_cond_broadcast(&pid_cond);
     pthread_mutex_unlock(&pid_lock);
+    if (notice.si_pid) signal_queue_child(&notice);
+}
+
+/* One event source per process that forks. Check on registration too:
+ * an early SIGCHLD can predate dispatch activation. */
+static dispatch_source_t child_events;
+static void monitor_children(void) {
+    child_events = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGCHLD, 0,
+                        dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
+    if (!child_events) return;
+    dispatch_source_set_registration_handler_f(child_events, collect_children);
+    dispatch_source_set_event_handler_f(child_events, collect_children);
+    dispatch_activate(child_events);
+}
+
+int proc_reserve_child(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, monitor_children);
+    if (!child_events) return -1;
+    pthread_mutex_lock(&pid_lock);
+    int slot = 0;
+    while (slot < proc_capacity &&
+           (proc_table[slot].active || proc_table[slot].reserved)) ++slot;
+    /* A long-running guest can defer more than 64 waits. Do not evict
+     * earlier results to make room. Bound growth by the process limit. */
+    if (slot == proc_capacity) {
+        struct rlimit limit;
+        if (getrlimit(RLIMIT_NPROC, &limit) < 0 ||
+            (rlim_t)slot >= limit.rlim_cur || slot == INT_MAX) {
+            pthread_mutex_unlock(&pid_lock);
+            return -1;
+        }
+        rlim_t size = slot ? (rlim_t)slot * 2 : 16;
+        if (size > limit.rlim_cur) size = limit.rlim_cur;
+        if (size > INT_MAX) size = INT_MAX;
+        proc_entry_t *table = realloc(proc_table, size * sizeof(*table));
+        if (!table) {
+            pthread_mutex_unlock(&pid_lock);
+            return -1;
+        }
+        memset(table + slot, 0, (size - slot) * sizeof(*table));
+        proc_table = table;
+        proc_capacity = (int)size;
+    }
+    proc_table[slot].reserved = 1;
+    pthread_mutex_unlock(&pid_lock);
+    return slot;
+}
+
+void proc_publish_child(int slot, pid_t host_pid, int64_t child_pid) {
+    int autoreap = signal_child_autoreap();
+    linux_siginfo_t notice = {0};
+    pthread_mutex_lock(&pid_lock);
+    proc_entry_t *p = &proc_table[slot];
+    *p = (proc_entry_t){.host_pid = host_pid, .guest_pid = child_pid,
+                        .active = host_pid > 0};
+    /* An immediate exit may have raced with publication. */
+    if (p->active) poll_child(p, 0, autoreap, &notice);
+    pthread_mutex_unlock(&pid_lock);
+    if (notice.si_pid) signal_queue_child(&notice);
 }
 
 /* ---------- sys_ptrace ---------- */
@@ -597,7 +823,43 @@ static int write_rusage_to_guest(guest_t *g, uint64_t gva,
     return guest_write(g, gva, &lru, sizeof(lru));
 }
 
-/* ---------- sys_wait4 ---------- */
+/* The event source and both wait syscalls share the same serialized
+ * status transition. No blocking host wait may race with a reaper. */
+static int64_t wait_child(int64_t pid, int options, int peek, proc_entry_t *out) {
+    int flags = 0;
+    if (options & 2) flags |= WUNTRACED;
+    if (options & 8) flags |= WCONTINUED;
+    for (;;) {
+        int autoreap = signal_child_autoreap();
+        linux_siginfo_t notice = {0};
+        int64_t result = -LINUX_ECHILD;
+        pthread_mutex_lock(&pid_lock);
+        for (int i = 0; i < proc_capacity; ++i) {
+            proc_entry_t *p = &proc_table[i];
+            if (!p->active || (pid != -1 && pid != p->guest_pid)) continue;
+            int ready = poll_child(p, flags, autoreap, &notice);
+            if (!p->active) continue;
+            if (ready < 0) {
+                result = linux_errno();
+                break;
+            }
+            if (!ready) {
+                result = 0;
+                continue;
+            }
+            *out = *p;
+            if (p->exited && !peek) p->active = 0;
+            result = p->guest_pid;
+            break;
+        }
+        int block = result == 0 && !(options & 1);
+        if (block && !notice.si_pid)
+            pthread_cond_wait(&pid_cond, &pid_lock);
+        pthread_mutex_unlock(&pid_lock);
+        if (notice.si_pid) signal_queue_child(&notice);
+        if (!block) return result;
+    }
+}
 
 int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
                   int options, uint64_t rusage_gva) {
@@ -622,328 +884,32 @@ int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
          * to the process table for regular fork children. */
     }
 
-    /* Translate Linux wait options */
-    int mac_options = 0;
-    if (options & 1) mac_options |= WNOHANG;     /* WNOHANG = 1 on both */
-    if (options & 2) mac_options |= WUNTRACED;   /* WUNTRACED = 2 on both */
-    if (options & 8) mac_options |= WCONTINUED;  /* WCONTINUED: Linux=8, macOS=0x10 */
-
-    pthread_mutex_lock(&pid_lock);
-
-    if (pid == -1) {
-        /* Wait for any child.  Always poll with WNOHANG first so we
-         * don't block on one specific child while another exits.  If
-         * blocking (no WNOHANG) and no child is ready, sleep briefly
-         * and retry — this gives correct "wait for any" semantics. */
-        for (;;) {
-            int found_any_child = 0;
-            for (int i = 0; i < PROC_TABLE_SIZE; i++) {
-                if (!proc_table[i].active)
-                    continue;
-                found_any_child = 1;
-                if (proc_table[i].exited) {
-                    /* Already reaped (from CLONE_VFORK wait) */
-                    int64_t gpid = proc_table[i].guest_pid;
-                    int32_t linux_status = proc_table[i].exit_status;
-                    proc_table[i].active = 0;
-                    pthread_mutex_unlock(&pid_lock);
-                    if (status_gva &&
-                        guest_write(g, status_gva, &linux_status, 4) < 0)
-                        return -LINUX_EFAULT;
-                    /* Pre-exited entries have no rusage; zero-fill. */
-                    if (rusage_gva)
-                        write_rusage_to_guest(g, rusage_gva,
-                                              &(struct rusage){0});
-                    return gpid;
-                }
-
-                pid_t host_pid = proc_table[i].host_pid;
-                int64_t gpid = proc_table[i].guest_pid;
-                int slot = i;
-                pthread_mutex_unlock(&pid_lock);
-
-                int status;
-                struct rusage ru;
-                pid_t ret = wait4(host_pid, &status, mac_options | WNOHANG,
-                                  rusage_gva ? &ru : NULL);
-                if (ret > 0) {
-                    if (status_gva) {
-                        int32_t linux_status = status;
-                        if (guest_write(g, status_gva, &linux_status, 4) < 0) {
-                            /* Child already reaped — match Linux: return EFAULT */
-                            pthread_mutex_lock(&pid_lock);
-                            if (proc_table[slot].active &&
-                                proc_table[slot].host_pid == host_pid)
-                                proc_table[slot].active = 0;
-                            pthread_mutex_unlock(&pid_lock);
-                            return -LINUX_EFAULT;
-                        }
-                    }
-                    if (rusage_gva &&
-                        write_rusage_to_guest(g, rusage_gva, &ru) < 0) {
-                        pthread_mutex_lock(&pid_lock);
-                        if (proc_table[slot].active &&
-                            proc_table[slot].host_pid == host_pid)
-                            proc_table[slot].active = 0;
-                        pthread_mutex_unlock(&pid_lock);
-                        return -LINUX_EFAULT;
-                    }
-                    pthread_mutex_lock(&pid_lock);
-                    if (proc_table[slot].active &&
-                        proc_table[slot].host_pid == host_pid)
-                        proc_table[slot].active = 0;
-                    pthread_mutex_unlock(&pid_lock);
-                    return gpid;
-                }
-                /* ret == 0 (not exited) or ret < 0 (error): try next */
-                pthread_mutex_lock(&pid_lock);
-            }
-
-            if (!found_any_child) {
-                pthread_mutex_unlock(&pid_lock);
-                return -LINUX_ECHILD;
-            }
-            if (mac_options & WNOHANG) {
-                pthread_mutex_unlock(&pid_lock);
-                return 0;
-            }
-
-            /* Blocking mode: no child exited yet.  Wait on condvar for
-             * a child exit notification (signaled by proc_mark_child_exited).
-             * Use timedwait with 100ms timeout as a safety net — the condvar
-             * handles normal exits, the timeout catches edge cases where
-             * the host wait4 detects exit before proc_mark_child_exited. */
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += 100000000; /* 100ms */
-            if (ts.tv_nsec >= 1000000000) {
-                ts.tv_sec++;
-                ts.tv_nsec -= 1000000000;
-            }
-            pthread_cond_timedwait(&pid_cond, &pid_lock, &ts);
-        }
-    }
-
-    /* Wait for specific guest PID */
-    for (int i = 0; i < PROC_TABLE_SIZE; i++) {
-        if (proc_table[i].active && proc_table[i].guest_pid == pid) {
-            if (proc_table[i].exited) {
-                int64_t gpid = proc_table[i].guest_pid;
-                int32_t linux_status = proc_table[i].exit_status;
-                proc_table[i].active = 0;
-                pthread_mutex_unlock(&pid_lock);
-                if (status_gva &&
-                    guest_write(g, status_gva, &linux_status, 4) < 0)
-                    return -LINUX_EFAULT;
-                /* Pre-exited entries have no rusage; zero-fill. */
-                if (rusage_gva)
-                    write_rusage_to_guest(g, rusage_gva,
-                                          &(struct rusage){0});
-                return gpid;
-            }
-
-            pid_t host_pid = proc_table[i].host_pid;
-            int64_t gpid = proc_table[i].guest_pid;
-            int slot = i;
-            pthread_mutex_unlock(&pid_lock);
-
-            int status;
-            struct rusage ru;
-            pid_t ret = wait4(host_pid, &status, mac_options,
-                              rusage_gva ? &ru : NULL);
-            if (ret > 0) {
-                if (status_gva) {
-                    int32_t linux_status = status;
-                    if (guest_write(g, status_gva, &linux_status, 4) < 0) {
-                        pthread_mutex_lock(&pid_lock);
-                        if (proc_table[slot].active &&
-                            proc_table[slot].host_pid == host_pid)
-                            proc_table[slot].active = 0;
-                        pthread_mutex_unlock(&pid_lock);
-                        return -LINUX_EFAULT;
-                    }
-                }
-                if (rusage_gva &&
-                    write_rusage_to_guest(g, rusage_gva, &ru) < 0) {
-                    pthread_mutex_lock(&pid_lock);
-                    if (proc_table[slot].active &&
-                        proc_table[slot].host_pid == host_pid)
-                        proc_table[slot].active = 0;
-                    pthread_mutex_unlock(&pid_lock);
-                    return -LINUX_EFAULT;
-                }
-                pthread_mutex_lock(&pid_lock);
-                /* Re-validate slot: another thread may have reaped it */
-                if (proc_table[slot].active &&
-                    proc_table[slot].host_pid == host_pid)
-                    proc_table[slot].active = 0;
-                pthread_mutex_unlock(&pid_lock);
-                /* Queue SIGCHLD for parent process */
-                signal_queue(LINUX_SIGCHLD);
-                return gpid;
-            } else if (ret == 0) {
-                return 0; /* WNOHANG */
-            }
-            return linux_errno();
-        }
-    }
-    pthread_mutex_unlock(&pid_lock);
-
-    return -LINUX_ECHILD;
+    proc_entry_t child;
+    int64_t result = wait_child(pid, options, 0, &child);
+    if (result <= 0) return result;
+    if (status_gva && guest_write(g, status_gva, &child.status, 4) < 0)
+        return -LINUX_EFAULT;
+    if (rusage_gva && write_rusage_to_guest(g, rusage_gva, &child.usage) < 0)
+        return -LINUX_EFAULT;
+    return result;
 }
-
-/* ---------- sys_waitid ---------- */
-
-/* Linux siginfo_t field offsets on aarch64 (LP64) */
-#define SIGINFO_SIZE         128
-#define SIGINFO_OFF_SIGNO      0   /* int32_t si_signo */
-#define SIGINFO_OFF_ERRNO      4   /* int32_t si_errno */
-#define SIGINFO_OFF_CODE       8   /* int32_t si_code */
-#define SIGINFO_OFF_PID       16   /* pid_t (int32_t) */
-#define SIGINFO_OFF_UID       20   /* uid_t (uint32_t) */
-#define SIGINFO_OFF_STATUS    24   /* int32_t si_status */
-
-/* si_code values for SIGCHLD */
-#define CLD_EXITED   1
-#define CLD_KILLED   2
-#define CLD_DUMPED   3
-
-/* waitid idtype values */
-#define P_ALL  0
-#define P_PID  1
-#define P_PGID 2
 
 int64_t sys_waitid(guest_t *g, int idtype, int64_t id,
                    uint64_t infop_gva, int options) {
-    /* Translate options: Linux WEXITED=4, WNOHANG=1, WSTOPPED=2,
-     * WCONTINUED=8, WNOWAIT=0x01000000 */
-#define LINUX_WNOWAIT 0x01000000
-    int mac_options = 0;
-    if (options & 1) mac_options |= WNOHANG;
-    if (options & 2) mac_options |= WUNTRACED;
-    if (options & 8) mac_options |= WCONTINUED;
-    /* WEXITED (4) is implied by waitpid */
-
-    /* Convert idtype+id to a waitpid-compatible pid argument */
-    pid_t wait_pid;
-    switch (idtype) {
-    case P_ALL:  wait_pid = -1; break;
-    case P_PID:  wait_pid = (pid_t)id; break;
-    case P_PGID: wait_pid = -(pid_t)id; break;
-    default:     return -LINUX_EINVAL;
+    const int linux_wnowait = 0x01000000;
+    /* P_ALL and P_PGID search this guest's children. P_PID selects one. */
+    if (idtype < 0 || idtype > 2) return -LINUX_EINVAL;
+    proc_entry_t child;
+    int64_t result = wait_child(idtype == 1 ? id : -1, options,
+                                options & linux_wnowait, &child);
+    if (result < 0) return result;
+    if (infop_gva) {
+        linux_siginfo_t info = {0};
+        if (result) info = child_info(&child);
+        if (guest_write(g, infop_gva, &info, sizeof(info)) < 0)
+            return -LINUX_EFAULT;
     }
-
-    /* Search process table for matching entry.  P_ALL must scan all
-     * children (not block on the first non-exited one), so we always
-     * use WNOHANG in the inner loop and retry with timedwait if the
-     * caller requested blocking. */
-    pthread_mutex_lock(&pid_lock);
-    for (;;) {
-        int found_any = 0;
-
-        for (int i = 0; i < PROC_TABLE_SIZE; i++) {
-            if (!proc_table[i].active) continue;
-
-            /* Match: P_ALL matches any, P_PID matches guest_pid */
-            if (idtype == P_PID && proc_table[i].guest_pid != wait_pid)
-                continue;
-
-            found_any = 1;
-            int status;
-            pid_t ret;
-            int32_t gpid32 = (int32_t)proc_table[i].guest_pid;
-
-            if (proc_table[i].exited) {
-                /* Already reaped (from CLONE_VFORK wait) */
-                status = proc_table[i].exit_status;
-                ret = proc_table[i].host_pid;
-            } else {
-                pid_t host_pid = proc_table[i].host_pid;
-                pthread_mutex_unlock(&pid_lock);
-                ret = waitpid(host_pid, &status, WNOHANG);
-                if (ret == 0) {
-                    /* This child hasn't exited yet — continue checking
-                     * others (P_ALL must scan all children). */
-                    pthread_mutex_lock(&pid_lock);
-                    continue;
-                }
-                if (ret < 0) {
-                    pthread_mutex_lock(&pid_lock);
-                    continue; /* Child may have been reaped concurrently */
-                }
-                pthread_mutex_lock(&pid_lock);
-            }
-
-            /* Fill siginfo_t in guest memory */
-            if (infop_gva) {
-                uint8_t si[SIGINFO_SIZE];
-                memset(si, 0, sizeof(si));
-
-                int32_t signo = LINUX_SIGCHLD;
-                int32_t si_code;
-                int32_t si_status;
-
-                if (WIFEXITED(status)) {
-                    si_code = CLD_EXITED;
-                    si_status = WEXITSTATUS(status);
-                } else if (WIFSIGNALED(status)) {
-                    si_code = WCOREDUMP(status) ? CLD_DUMPED : CLD_KILLED;
-                    si_status = WTERMSIG(status);
-                } else {
-                    si_code = CLD_EXITED;
-                    si_status = 0;
-                }
-
-                memcpy(si + SIGINFO_OFF_SIGNO, &signo, 4);
-                memcpy(si + SIGINFO_OFF_CODE, &si_code, 4);
-                memcpy(si + SIGINFO_OFF_PID, &gpid32, 4);
-                uint32_t uid = 0;
-                memcpy(si + SIGINFO_OFF_UID, &uid, 4);
-                memcpy(si + SIGINFO_OFF_STATUS, &si_status, 4);
-
-                if (guest_write(g, infop_gva, si, SIGINFO_SIZE) < 0) {
-                    pthread_mutex_unlock(&pid_lock);
-                    return -LINUX_EFAULT;
-                }
-            }
-
-            /* Don't remove from table if WNOWAIT is set.
-             * Re-validate slot after re-locking (another thread may have
-             * reused it while we released the lock for waitpid). */
-            if (!(options & LINUX_WNOWAIT) &&
-                proc_table[i].active && proc_table[i].host_pid == ret)
-                proc_table[i].active = 0;
-
-            pthread_mutex_unlock(&pid_lock);
-            return 0; /* waitid returns 0 on success */
-        }
-
-        if (!found_any) {
-            pthread_mutex_unlock(&pid_lock);
-            return -LINUX_ECHILD;
-        }
-
-        if (mac_options & WNOHANG) {
-            pthread_mutex_unlock(&pid_lock);
-            /* Per POSIX/Linux: zero siginfo when WNOHANG returns with
-             * no waitable children, so callers can distinguish via si_pid. */
-            if (infop_gva) {
-                uint8_t zeros[SIGINFO_SIZE] = {0};
-                guest_write(g, infop_gva, zeros, SIGINFO_SIZE);
-            }
-            return 0;
-        }
-
-        /* Blocking: wait on condvar (100ms timeout as safety net) */
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 100000000;
-        if (ts.tv_nsec >= 1000000000) {
-            ts.tv_sec++;
-            ts.tv_nsec -= 1000000000;
-        }
-        pthread_cond_timedwait(&pid_cond, &pid_lock, &ts);
-    }
+    return 0;
 }
 
 /* ---------- vCPU run loop ---------- */
@@ -985,6 +951,7 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
      * separate flag so role and watchdog-enablement no longer conflate. */
     const int watchdog = is_main && timeout_sec > 0;
     const char *prefix = is_main ? "hl" : "hl: worker";
+    if (gdb_stub_is_active()) gdb_stub_sync_debug_regs(vcpu);
 
     /* Main thread: set up alarm-based per-iteration timeout.
      * Guest ITIMER_REAL is emulated internally by signal_check_timer()
@@ -1012,8 +979,10 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
         iter++;
 
         /* Main: arm per-iteration safety timeout (opt-in watchdog) */
-        if (watchdog)
+        if (watchdog) {
+            g_timeout_vcpu = vcpu;
             alarm((unsigned)timeout_sec);
+        }
 
         HV_CHECK_CTX(hv_vcpu_run(vcpu), vcpu, g);
 
@@ -1101,8 +1070,12 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
                     }
 
                     int ret = syscall_dispatch(vcpu, g, &exit_code, verbose);
-                    if (ret == 1)
+                    vcpu = current_thread->vcpu;
+                    vexit = current_thread->vexit;
+                    if (ret == 1) {
                         running = 0;
+                        break;
+                    }
                     /* ret == SYSCALL_EXEC_HAPPENED: exec replaced the process,
                      * X0 already set by sys_execve, just continue loop */
 
@@ -1444,6 +1417,7 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
                      * and resume execution correctly. */
                     uint64_t brk_pc;
                     hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &brk_pc);
+                    trace_trap_frames(vcpu, g, brk_pc);
 
                     if (verbose) {
                         fprintf(stderr, "%s: BRK at 0x%llx → %s\n",
@@ -1580,8 +1554,12 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
                                     (unsigned long long)x30,
                                     (unsigned long long)sp,
                                     (unsigned long long)tpidr);
+                            pthread_mutex_lock(&mmap_lock);
                             log_fault_region(prefix, g, "ELR", elr_addr);
                             log_fault_region(prefix, g, "X30", x30);
+                            pthread_mutex_unlock(&mmap_lock);
+                            trace_abort_sites(g, elr_addr, x30, x29, sp,
+                                              far_addr, esr, code_name);
                         }
                     } else {
                         /* EC=0x00 (undefined instruction) or other unrecognized
@@ -1743,7 +1721,7 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
                     int reason = (ec == 0x30) ? GDB_STOP_BREAKPOINT
                                               : GDB_STOP_STEP;
                     uint64_t stop_pc;
-                    hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &stop_pc);
+                    hv_vcpu_get_reg(vcpu, HV_REG_PC, &stop_pc);
                     if (verbose)
                         fprintf(stderr, "%s: debug exception EC=0x%x "
                                 "at PC=0x%llx → GDB\n",
@@ -1752,9 +1730,13 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
                     gdb_stub_handle_stop(reason, stop_pc);
                     /* After GDB resumes, re-sync debug registers */
                     gdb_stub_sync_debug_regs(vcpu);
-                } else if (verbose) {
-                    fprintf(stderr, "%s: debug exception EC=0x%x "
-                            "(no GDB attached)\n", prefix, ec);
+                } else {
+                    /* A client can detach while another vCPU retains its
+                     * last programmed points. Clear them before retrying. */
+                    gdb_stub_sync_debug_regs(vcpu);
+                    if (verbose)
+                        fprintf(stderr, "%s: debug exception EC=0x%x "
+                                "(no GDB attached)\n", prefix, ec);
                 }
             } else if (ec == 0x34 || ec == 0x35) {
                 /* EC=0x34: Watchpoint from lower EL (EL0, data abort).
@@ -1769,9 +1751,11 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
                                 (unsigned long long)wp_addr);
                     gdb_stub_handle_stop(GDB_STOP_WATCHPOINT, wp_addr);
                     gdb_stub_sync_debug_regs(vcpu);
-                } else if (verbose) {
-                    fprintf(stderr, "%s: watchpoint EC=0x%x "
-                            "(no GDB attached)\n", prefix, ec);
+                } else {
+                    gdb_stub_sync_debug_regs(vcpu);
+                    if (verbose)
+                        fprintf(stderr, "%s: watchpoint EC=0x%x "
+                                "(no GDB attached)\n", prefix, ec);
                 }
             } else if (ec == 0x01) {
                 /* WFI/WFE trapped — just continue */
@@ -1833,7 +1817,7 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
                 int cont_sig = thread_ptrace_stop(current_thread, 5);
                 if (cont_sig > 0) {
                     signal_queue(cont_sig);
-                    int sr = signal_deliver(vcpu, g, &exit_code);
+                    int sr = signal_deliver_preempted(vcpu, g, &exit_code);
                     if (sr < 0) running = 0;
                 }
                 continue;
@@ -1846,7 +1830,7 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
              * resume the vCPU. This enables alarm()/SIGALRM delivery
              * and tgkill-based signals in compute-bound loops. */
             if (signal_pending()) {
-                int sig_ret = signal_deliver(vcpu, g, &exit_code);
+                int sig_ret = signal_deliver_preempted(vcpu, g, &exit_code);
                 if (sig_ret < 0)
                     running = 0;
                 /* sig_ret >= 0: signal delivered or nothing pending,

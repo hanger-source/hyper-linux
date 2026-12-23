@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* fork_ipc.c — Fork/clone IPC for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -9,7 +10,7 @@
  */
 #include "fork_ipc.h"
 #include "device.h"   /* hl_device_node_index/by_index */
-#include "syscall_proc.h"    /* proc_get_pid, proc_set_identity, proc_alloc_pid, proc_register_child, proc_mark_child_exited, proc_set_shim, proc_get_shim_blob, proc_get_shim_size, proc_init */
+#include "syscall_proc.h"
 #include "syscall_internal.h" /* fd_table, FD_TABLE_SIZE */
 #include "syscall.h"         /* syscall_init, FD_CLOSED, FD_STDIO, etc. */
 #include "syscall_signal.h"  /* signal_get_state, signal_set_state, signal_state_t */
@@ -19,12 +20,17 @@
 #include "thread.h"          /* thread_alloc, thread_alloc_sp_el1, current_thread */
 #include "vdso.h"            /* vdso_build, vdso_publisher_start/stop */
 #include "syscall_shm.h"     /* hl_shm_fork_export/import */
+#include "syscall_net.h"
+#include "seqpacket.h"
+#include "netlink.h"
+#include "file_mmap.h"
 #include "futex.h"           /* futex_wake_one */
 #include "fd_object.h"
 #include "audio_oss.h"
 #include "audio.h"           /* hl_audio_backend_name */
 #include "vfs.h"
 #include "trace.h"
+#include "gdb_stub.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,6 +44,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <sys/clonefile.h>
 #include <dirent.h>             /* fdopendir, for DIR* reconstruction in child */
 #include <sys/wait.h>
 #include <mach-o/dyld.h>
@@ -47,16 +54,54 @@
 /* Magic values for IPC frame delimiters */
 #define IPC_MAGIC_HEADER  0x484C464BU  /* "HLFK" */
 #define IPC_MAGIC_SENTINEL 0x484C4F4BU /* "HLOK" */
-#define IPC_VERSION       7            /* v7: recreate kqueue-backed epoll fds */
+#define IPC_VERSION       17           /* v17: bounded SCM_RIGHTS batches */
 #define IPC_FD_HAS_OBJECT 1            /* ipc_fd_entry_t.pad: synthetic open-file follows */
 #define IPC_FD_RECREATE_EPOLL 2        /* ipc_fd_entry_t.pad: epoll state follows */
+#define IPC_FD_MMAP_BACKING 4         /* regular fd has an internal HVF handle */
+
+static int vfork_notify_fd = -1;
+
+int fork_vfork_exec(guest_t *g) {
+    /* Ordinary fork children also need fresh backing on exec: their private
+     * mapping cannot back later forks and otherwise forces a huge IPC copy. */
+    if (vfork_notify_fd < 0 && (g->shm_fd >= 0 || g->is_rosetta)) return 0;
+    char name[] = "/tmp/hl-exec-XXXXXX";
+    int backing = mkstemp(name);
+    if (backing < 0) return -1;
+    unlink(name);
+    fcntl(backing, F_SETFD, FD_CLOEXEC);
+    if (ftruncate(backing, (off_t)g->guest_size) < 0) {
+        close(backing);
+        return -1;
+    }
+    void *memory = mmap(NULL, g->guest_size, PROT_READ | PROT_WRITE,
+                        MAP_SHARED, backing, 0);
+    if (memory == MAP_FAILED) {
+        close(backing);
+        return -1;
+    }
+    /* Do not touch inherited PTEs: vfork still shares them with its parent. */
+    hl_file_mmap_clear(g);
+    HV_CHECK(hv_vm_unmap(GUEST_IPA_BASE, g->guest_size));
+    HV_CHECK(hv_vm_map(memory, GUEST_IPA_BASE, g->guest_size,
+                       HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    munmap(g->host_base, g->guest_size);
+    g->host_base = memory;
+    if (g->shm_fd >= 0) close(g->shm_fd);
+    g->shm_fd = backing;
+    /* Fresh memory is already zero; do not fault in the old image's pages. */
+    guest_region_clear(g);
+    if (vfork_notify_fd >= 0) close(vfork_notify_fd);
+    vfork_notify_fd = -1;
+    return 0;
+}
 
 /* IPC header: sent first over socketpair */
 typedef struct {
     uint32_t magic;
     uint32_t version;        /* Protocol version for forward compatibility */
     uint32_t ipa_bits;       /* IPA width for HVF VM (e.g., 36, 40, 48) */
-    uint32_t has_shm;        /* Non-zero: shm fd follows (COW fork path) */
+    uint32_t has_shm;        /* 0: copied, 1: file snapshot, 2: shared vfork */
     int64_t  child_pid;
     int64_t  parent_pid;
     /* Guest state */
@@ -234,72 +279,83 @@ static int receive_epoll_states(int sock) {
     return result;
 }
 
-/* Send file descriptors via SCM_RIGHTS ancillary message */
+/* A large table does not fit in one Darwin SCM_RIGHTS control message.
+ * Both peers know the exact count (including auxiliary handles) and use
+ * one data byte per batch to keep rights aligned on the stream socket.
+ * Wait for the receiver to drain each non-final batch: multiple small
+ * sends can otherwise still hit EMSGSIZE with rights in flight. */
+#define IPC_RIGHTS_BATCH 64
+typedef union {
+    struct cmsghdr align;
+    unsigned char bytes[CMSG_SPACE(IPC_RIGHTS_BATCH * sizeof(int))];
+} ipc_rights_t;
+
 static int send_fds(int sock, const int *fds, int count) {
-    if (count <= 0) return 0;
-
-    /* Send the count first as regular data */
-    char dummy = 'F';
-    struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
-
-    size_t cmsg_size = CMSG_SPACE(count * sizeof(int));
-    uint8_t *cmsg_buf = calloc(1, cmsg_size);
-    if (!cmsg_buf) return -1;
-
-    struct msghdr msg = {0};
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf;
-    msg.msg_controllen = cmsg_size;
-
-    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-    cmsg->cmsg_level = SOL_SOCKET;
-    cmsg->cmsg_type = SCM_RIGHTS;
-    cmsg->cmsg_len = CMSG_LEN(count * sizeof(int));
-    memcpy(CMSG_DATA(cmsg), fds, count * sizeof(int));
-
-    ssize_t ret = sendmsg(sock, &msg, 0);
-    free(cmsg_buf);
-    return ret < 0 ? -1 : 0;
+    char marker = 'F';
+    struct iovec iov = { .iov_base = &marker, .iov_len = 1 };
+    while (count > 0) {
+        int batch = count < IPC_RIGHTS_BATCH ? count : IPC_RIGHTS_BATCH;
+        ipc_rights_t control = {0};
+        struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
+            .msg_control = control.bytes,
+            .msg_controllen = CMSG_SPACE(batch * sizeof(int)) };
+        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(batch * sizeof(int));
+        memcpy(CMSG_DATA(cmsg), fds, batch * sizeof(int));
+        ssize_t n;
+        do { n = sendmsg(sock, &msg, 0); } while (n < 0 && errno == EINTR);
+        if (n != 1) {
+            fprintf(stderr, "hl: fork: SCM_RIGHTS send failed, %d of %d remaining: %s\n",
+                    batch, count, n < 0 ? strerror(errno) : "short write");
+            return -1;
+        }
+        fds += batch;
+        count -= batch;
+        if (count) {
+            char ack;
+            if (ipc_read_all(sock, &ack, 1) < 0 || ack != 'A') return -1;
+        }
+    }
+    return 0;
 }
 
-/* Receive file descriptors via SCM_RIGHTS ancillary message */
-static int recv_fds(int sock, int *fds, int max_count, int *out_count) {
-    char dummy;
-    struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
-
-    size_t cmsg_size = CMSG_SPACE(max_count * sizeof(int));
-    uint8_t *cmsg_buf = calloc(1, cmsg_size);
-    if (!cmsg_buf) return -1;
-
-    struct msghdr msg = {0};
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf;
-    msg.msg_controllen = cmsg_size;
-
-    ssize_t ret = recvmsg(sock, &msg, 0);
-    if (ret < 0) {
-        free(cmsg_buf);
-        return -1;
-    }
-
-    *out_count = 0;
-    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-    if (cmsg && cmsg->cmsg_level == SOL_SOCKET &&
-        cmsg->cmsg_type == SCM_RIGHTS) {
-        if (cmsg->cmsg_len < CMSG_LEN(0)) {
-            free(cmsg_buf);
-            return -1;  /* malformed cmsg */
+/* On failure no descriptors from this transfer remain owned by the caller. */
+static int recv_fds(int sock, int *fds, int count) {
+    int received = 0;
+    while (received < count) {
+        int batch = count - received;
+        if (batch > IPC_RIGHTS_BATCH) batch = IPC_RIGHTS_BATCH;
+        char marker;
+        struct iovec iov = { .iov_base = &marker, .iov_len = 1 };
+        ipc_rights_t control = {0};
+        struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
+            .msg_control = control.bytes,
+            .msg_controllen = CMSG_SPACE(batch * sizeof(int)) };
+        ssize_t n;
+        do { n = recvmsg(sock, &msg, 0); } while (n < 0 && errno == EINTR);
+        if (n != 1) {
+            fprintf(stderr, "hl: fork-child: received %d of %d handles: %s\n",
+                    received, count, n < 0 ? strerror(errno) : "EOF");
+            goto fail;
         }
-        int n = (int)((cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int));
-        if (n > max_count) n = max_count;
-        memcpy(fds, CMSG_DATA(cmsg), n * sizeof(int));
-        *out_count = n;
+        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+        if (!cmsg || cmsg->cmsg_level != SOL_SOCKET ||
+            cmsg->cmsg_type != SCM_RIGHTS || cmsg->cmsg_len < CMSG_LEN(0) ||
+            cmsg->cmsg_len > msg.msg_controllen) goto fail;
+        size_t size = cmsg->cmsg_len - CMSG_LEN(0);
+        if (size > batch * sizeof(int)) goto fail;
+        memcpy(fds + received, CMSG_DATA(cmsg), size);
+        received += (int)(size / sizeof(int));
+        if (marker != 'F' || (msg.msg_flags & MSG_CTRUNC) ||
+            size != batch * sizeof(int)) goto fail;
+        if (received < count && ipc_write_all(sock, "A", 1) < 0) goto fail;
     }
-
-    free(cmsg_buf);
     return 0;
+fail:
+    for (int i = 0; i < received; i++) close(fds[i]);
+    return -1;
 }
 
 /* ---------- fork_child_main ---------- */
@@ -327,22 +383,32 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
 
     /* Set process identity via accessor (static state lives in syscall_proc.c) */
     proc_set_identity(hdr.child_pid, hdr.parent_pid);
+    int allocator_fd;
+    if (recv_fds(ipc_fd, &allocator_fd, 1) < 0) {
+        fprintf(stderr, "hl: fork-child: failed to receive PID allocator\n");
+        return 1;
+    }
+    if (proc_pid_allocator_import(allocator_fd) < 0) {
+        fprintf(stderr, "hl: fork-child: failed to import PID allocator\n");
+        return 1;
+    }
+    hl_trace(HL_TRACE_FORK, "identity guest_pid=%lld guest_ppid=%lld",
+             (long long)hdr.child_pid, (long long)hdr.parent_pid);
 
     /* Step 2: Create guest VM — COW path (shm) or legacy path (region copy) */
     guest_t g;
 
     if (hdr.has_shm) {
-        /* COW fork: receive shm fd via SCM_RIGHTS, then map MAP_PRIVATE.
-         * This gives us an instant copy-on-write snapshot of the parent's
-         * entire guest memory — no region enumeration or byte copying. */
+        /* Ordinary fork receives an independent APFS snapshot. vfork
+         * receives the parent's backing until exec or exit. */
         int shm_fd = -1;
-        int shm_count = 0;
-        if (recv_fds(ipc_fd, &shm_fd, 1, &shm_count) < 0 || shm_count != 1) {
+        if (recv_fds(ipc_fd, &shm_fd, 1) < 0) {
             fprintf(stderr, "hl: fork-child: failed to receive shm fd\n");
             close(ipc_fd);
             return 1;
         }
-        if (guest_init_from_shm(&g, shm_fd, hdr.guest_size, hdr.ipa_bits) < 0) {
+        if (guest_init_from_shm(&g, shm_fd, hdr.guest_size, hdr.ipa_bits,
+                                hdr.has_shm == 2) < 0) {
             fprintf(stderr, "hl: fork-child: guest_init_from_shm failed\n");
             close(ipc_fd);
             return 1;
@@ -415,6 +481,10 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
             guest_destroy(&g);
             return 1;
         }
+        if (hl_trace_on(HL_TRACE_FORK))
+            hl_trace(HL_TRACE_FORK, "receive region=%u offset=0x%llx bytes=%llu",
+                     i, (unsigned long long)rhdr.offset,
+                     (unsigned long long)rhdr.size);
 
         /* Read region data in chunks */
         uint8_t *dst = (uint8_t *)g.host_base + rhdr.offset;
@@ -428,6 +498,12 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
             }
             dst += chunk;
             remaining -= chunk;
+            if (hl_trace_on(HL_TRACE_FORK) &&
+                ((rhdr.size - remaining) % (64 * 1024 * 1024) == 0 ||
+                 remaining == 0))
+                hl_trace(HL_TRACE_FORK, "received region=%u bytes=%llu/%llu",
+                         i, (unsigned long long)(rhdr.size - remaining),
+                         (unsigned long long)rhdr.size);
         }
 
         if (verbose)
@@ -471,29 +547,23 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
             return 1;
         }
 
-        /* Receive host FDs via SCM_RIGHTS */
-        int *host_fds = calloc(num_fds, sizeof(int));
+        /* Native endpoints first, then auxiliary handles in entry order. */
+        uint32_t num_host_fds = num_fds;
+        for (uint32_t i = 0; i < num_fds; i++) {
+            if (fd_entries[i].type == FD_SEQPACKET ||
+                (fd_entries[i].type == FD_REGULAR &&
+                 (fd_entries[i].pad & IPC_FD_MMAP_BACKING))) num_host_fds++;
+            if (fd_entries[i].type == FD_NETLINK) num_host_fds += HL_NETLINK_AUX_FDS;
+        }
+        int *host_fds = calloc(num_host_fds, sizeof(int));
         if (!host_fds) {
             free(fd_entries);
             guest_destroy(&g);
             return 1;
         }
 
-        int received_count = 0;
-        if (recv_fds(ipc_fd, host_fds, (int)num_fds, &received_count) < 0) {
+        if (recv_fds(ipc_fd, host_fds, (int)num_host_fds) < 0) {
             fprintf(stderr, "hl: fork-child: failed to receive fds\n");
-            free(host_fds);
-            free(fd_entries);
-            guest_destroy(&g);
-            return 1;
-        }
-
-        if (received_count != (int)num_fds) {
-            fprintf(stderr, "hl: fork-child: fd count mismatch: "
-                    "received %d, expected %u\n",
-                    received_count, num_fds);
-            for (int fi = 0; fi < received_count; fi++)
-                close(host_fds[fi]);
             free(host_fds);
             free(fd_entries);
             guest_destroy(&g);
@@ -506,6 +576,7 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
          * use the child's existing stdio instead).
          * IPC_FD_HAS_OBJECT / IPC_FD_RECREATE_EPOLL mark placeholders whose
          * process-local host state is recreated after SCM_RIGHTS. */
+        uint32_t state_index = num_fds;
         for (uint32_t i = 0; i < num_fds; i++) {
             int gfd = fd_entries[i].guest_fd;
             if (gfd < 0 || gfd >= FD_TABLE_SIZE) continue;
@@ -514,10 +585,9 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
                 /* stdio fds are already set up by syscall_init.
                  * Close the received fd — SCM_RIGHTS created a new fd
                  * in the child, but we use the child's own stdio. */
-                if ((int)i < received_count)
-                    close(host_fds[i]);
+                close(host_fds[i]);
                 fd_table[gfd].linux_flags = fd_entries[i].linux_flags;
-            } else if ((int)i < received_count) {
+            } else {
                 int recreate_object =
                     fd_entries[i].type != FD_DEVICE &&
                     (fd_entries[i].pad & IPC_FD_HAS_OBJECT);
@@ -536,8 +606,50 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
                     /* Use fd_alloc_at to properly update the bitmap.
                      * Without this, fd_alloc() would see these slots as
                      * free and overwrite them on the first allocation. */
-                    fd_alloc_at(gfd, fd_entries[i].type, host_fds[i]);
+                    fd_alloc_at(gfd, fd_entries[i].type,
+                                fd_entries[i].type == FD_VIRTUAL_DIR
+                                ? -1 : host_fds[i]);
                     fd_table[gfd].linux_flags = fd_entries[i].linux_flags;
+                    if (fd_entries[i].type == FD_VIRTUAL_DIR) {
+                        fd_table[gfd].dir = hl_vdir_import(host_fds[i]);
+                        if (!fd_table[gfd].dir) {
+                            fprintf(stderr, "hl: fork-child: directory import failed\n");
+                            free(host_fds);
+                            free(fd_entries);
+                            guest_destroy(&g);
+                            return 1;
+                        }
+                    }
+                    if (fd_entries[i].type == FD_SEQPACKET &&
+                        hl_seqpacket_attach_state(gfd,
+                                                  host_fds[state_index++]) < 0) {
+                        fprintf(stderr, "hl: fork-child: seqpacket state import failed\n");
+                        free(host_fds);
+                        free(fd_entries);
+                        guest_destroy(&g);
+                        return 1;
+                    }
+                    if (fd_entries[i].type == FD_NETLINK) {
+                        int auxiliary[HL_NETLINK_AUX_FDS];
+                        for (int j = 0; j < HL_NETLINK_AUX_FDS; j++)
+                            auxiliary[j] = host_fds[state_index++];
+                        if (hl_netlink_attach(gfd, auxiliary) < 0) {
+                            fprintf(stderr, "hl: fork-child: netlink state import failed\n");
+                            free(host_fds);
+                            free(fd_entries);
+                            guest_destroy(&g);
+                            return 1;
+                        }
+                    }
+                    if (fd_entries[i].type == FD_REGULAR &&
+                        (fd_entries[i].pad & IPC_FD_MMAP_BACKING) &&
+                        hl_file_mmap_attach_fd(gfd, host_fds[state_index++]) < 0) {
+                        fprintf(stderr, "hl: fork-child: mmap backing import failed\n");
+                        free(host_fds);
+                        free(fd_entries);
+                        guest_destroy(&g);
+                        return 1;
+                    }
 
                     /* Re-derive FD_DEVICE's registry pointer from the index
                      * carried in pad, so fstat keeps the Linux numbers (V6). */
@@ -687,6 +799,40 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
             }
             hl_shm_fork_import(&g, recs, nshm);
             free(recs);
+        }
+    }
+
+    {
+        uint32_t count;
+        if (ipc_read_all(ipc_fd, &count, sizeof(count)) < 0 ||
+            count > HL_FILE_MAP_MAX) {
+            guest_destroy(&g);
+            return 1;
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            hl_file_map_record_t r;
+            if (ipc_read_all(ipc_fd, &r, sizeof(r)) < 0 ||
+                !r.length || (r.length & 4095) ||
+                r.length > 0x80000000ULL) {
+                guest_destroy(&g);
+                return 1;
+            }
+            size_t pages = r.length / 4096;
+            unsigned char *live = malloc(pages);
+            int fd;
+            if (!live || ipc_read_all(ipc_fd, live, pages) < 0 ||
+                recv_fds(ipc_fd, &fd, 1) < 0) {
+                free(live);
+                guest_destroy(&g);
+                return 1;
+            }
+            int rc = hl_file_mmap_import(&g, &r, fd, live);
+            free(live);
+            if (rc < 0) {
+                fprintf(stderr, "hl: fork-child: shared file import failed\n");
+                guest_destroy(&g);
+                return 1;
+            }
         }
     }
 
@@ -884,8 +1030,10 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
         return 1;
     }
 
-    /* Close IPC socket */
-    close(ipc_fd);
+    if (hdr.has_shm == 2)
+        vfork_notify_fd = ipc_fd;
+    else
+        close(ipc_fd);
 
     /* Step 8: Create vCPU and set up registers */
     hv_vcpu_t vcpu;
@@ -958,15 +1106,17 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
 
     /* The [vvar] time page is written only by the vDSO publisher thread,
      * which does not exist in a fork child (threads are not inherited). The
-     * COW child maps the backing file MAP_PRIVATE, so it never sees the
+     * fork child uses an independent snapshot, so it never sees the
      * parent's updates either — its clock_gettime()/gettimeofday() would be
      * frozen at the fork instant forever, and the guest takes the vDSO fast
      * path because the inherited page still carries a valid version stamp.
      * Re-establish the page and restart the publisher here. vdso_build()
      * also covers the legacy IPC copy path, which never transferred the
      * [vdso]/[vvar] pages at all. */
-    vdso_build(&g);
-    vdso_publisher_start(&g);
+    if (vfork_notify_fd < 0) {
+        vdso_build(&g);
+        vdso_publisher_start(&g);
+    }
 
     if (verbose)
         fprintf(stderr, "hl: fork-child: entering vCPU loop\n");
@@ -976,6 +1126,10 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
 
     vdso_publisher_stop();
     guest_destroy(&g);
+    if (vfork_notify_fd >= 0) {
+        close(vfork_notify_fd);
+        vfork_notify_fd = -1;
+    }
     return exit_code;
 }
 
@@ -1018,9 +1172,11 @@ static int64_t sys_clone_thread(hv_vcpu_t parent_vcpu, guest_t *g,
                                 uint64_t ctid_gva, int verbose) {
     /* Allocate guest TID */
     int64_t child_tid = proc_alloc_pid();
+    if (child_tid < 0) return -LINUX_EAGAIN;
 
     /* Allocate thread table slot */
-    thread_entry_t *t = thread_alloc(child_tid);
+    thread_entry_t *t = thread_alloc(child_tid,
+        !g->is_rosetta && !gdb_stub_is_active());
     if (!t) {
         fprintf(stderr, "hl: clone_thread: thread table full\n");
         return -LINUX_EAGAIN;
@@ -1167,18 +1323,13 @@ static void *thread_create_and_run(void *arg) {
     guest_t *g = tca->guest;
 
     /* Create vCPU on THIS thread (HVF requirement) */
-    hv_vcpu_t vcpu;
-    hv_vcpu_exit_t *vexit;
-    hv_return_t r = hv_vcpu_create(&vcpu, &vexit, NULL);
-    if (r != HV_SUCCESS) {
-        fprintf(stderr, "hl: thread tid=%lld: hv_vcpu_create failed: %d\n",
-                (long long)t->guest_tid, (int)r);
+    if (!thread_create_vcpu(t)) {
         free(tca);
         thread_deactivate(t);
         return NULL;
     }
-
-    thread_publish_vcpu(t, vcpu, vexit);
+    hv_vcpu_t vcpu = t->vcpu;
+    hv_vcpu_exit_t *vexit = t->vexit;
 
     /* Copy system registers from parent (shared page tables, same MMU config) */
     HV_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_VBAR_EL1, tca->vbar));
@@ -1289,9 +1440,11 @@ static int64_t sys_clone_vm(hv_vcpu_t parent_vcpu, guest_t *g,
                              uint64_t ctid_gva, int verbose) {
     /* Allocate guest TID */
     int64_t child_tid = proc_alloc_pid();
+    if (child_tid < 0) return -LINUX_EAGAIN;
 
     /* Allocate thread table slot */
-    thread_entry_t *t = thread_alloc(child_tid);
+    thread_entry_t *t = thread_alloc(child_tid,
+        !g->is_rosetta && !gdb_stub_is_active());
     if (!t) {
         fprintf(stderr, "hl: clone_vm: thread table full\n");
         return -LINUX_EAGAIN;
@@ -1419,18 +1572,13 @@ static void *vm_clone_thread_run(void *arg) {
     guest_t *g = tca->guest;
 
     /* Create vCPU on THIS thread (HVF requirement) */
-    hv_vcpu_t vcpu;
-    hv_vcpu_exit_t *vexit;
-    hv_return_t r = hv_vcpu_create(&vcpu, &vexit, NULL);
-    if (r != HV_SUCCESS) {
-        fprintf(stderr, "hl: vm_clone tid=%lld: hv_vcpu_create failed: %d\n",
-                (long long)t->guest_tid, (int)r);
+    if (!thread_create_vcpu(t)) {
         free(tca);
         thread_deactivate(t);
         return NULL;
     }
-
-    thread_publish_vcpu(t, vcpu, vexit);
+    hv_vcpu_t vcpu = t->vcpu;
+    hv_vcpu_exit_t *vexit = t->vexit;
 
     /* Copy system registers from parent */
     HV_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_VBAR_EL1, tca->vbar));
@@ -1531,12 +1679,124 @@ static void *vm_clone_thread_run(void *arg) {
  * pre-fix combined frame for this path was ~900KB (FD table + VFS mount
  * arrays on stack) and host-SIGBUS'd (___chkstk_darwin) when mpg123 cloned
  * a decode thread from a worker. Large arrays are heap-allocated below. */
+static void release_vfork_stack(uint64_t *stack) {
+    if (*stack) thread_free_sp_el1(*stack);
+}
+
+static int snapshot_backing(int source) {
+    char directory[] = "/tmp/hl-fork-XXXXXX";
+    if (!mkdtemp(directory)) return -1;
+    int dirfd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0) {
+        int saved = errno;
+        rmdir(directory);
+        errno = saved;
+        return -1;
+    }
+    int fd = -1;
+    if (fclonefileat(source, dirfd, "memory", 0) == 0)
+        fd = openat(dirfd, "memory", O_RDWR | O_CLOEXEC);
+    int saved = errno;
+    unlinkat(dirfd, "memory", 0);
+    close(dirfd);
+    rmdir(directory);
+    errno = saved;
+    return fd;
+}
+
+typedef struct {
+    guest_t state;
+    int memory_fd;
+} ipc_memory_snapshot_t;
+
+static void release_memory_snapshot(ipc_memory_snapshot_t **snapshot) {
+    ipc_memory_snapshot_t *s = *snapshot;
+    if (!s) return;
+    while (s->state.file_maps) {
+        hl_file_map_t *m = s->state.file_maps;
+        s->state.file_maps = m->next;
+        close(m->fd);
+        free(m->live);
+        free(m);
+    }
+    if (s->memory_fd >= 0) close(s->memory_fd);
+    free(s);
+}
+
+static ipc_memory_snapshot_t *capture_memory_snapshot(guest_t *g,
+                                                      int use_shm, int shared) {
+    ipc_memory_snapshot_t *s = calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->memory_fd = -1;
+    int rc = 0;
+    /* Keep allocator metadata, primary page tables and external views at
+     * one mapping epoch. IPC can block, so send only these owned copies. */
+    pthread_mutex_lock(&mmap_lock);
+    memcpy(&s->state, g, sizeof(*g));
+    s->state.file_maps = NULL;
+    hl_file_mmap_lock();
+    for (hl_file_map_t *m = g->file_maps; m; m = m->next) {
+        hl_file_map_t *copy = calloc(1, sizeof(*copy));
+        if (!copy) { rc = -1; break; }
+        copy->record = m->record;
+        copy->fd = fcntl(m->fd, F_DUPFD_CLOEXEC, 0);
+        copy->live = malloc(m->record.length / 4096);
+        if (copy->fd < 0 || !copy->live) {
+            if (copy->fd >= 0) close(copy->fd);
+            free(copy->live);
+            free(copy);
+            rc = -1;
+            break;
+        }
+        memcpy(copy->live, m->live, m->record.length / 4096);
+        copy->next = s->state.file_maps;
+        s->state.file_maps = copy;
+    }
+    hl_file_mmap_unlock();
+    if (rc == 0 && use_shm) {
+        s->memory_fd = shared ? fcntl(g->shm_fd, F_DUPFD_CLOEXEC, 0)
+                              : snapshot_backing(g->shm_fd);
+        if (s->memory_fd < 0) rc = -1;
+    }
+    int saved = errno;
+    pthread_mutex_unlock(&mmap_lock);
+    if (rc < 0) {
+        release_memory_snapshot(&s);
+        errno = saved;
+        return NULL;
+    }
+    return s;
+}
+
+/* A partial snapshot closes IPC before the child reaches its guest
+ * entry point. It has no guest PID visible to wait4, so reap it here. */
+static void reap_unregistered_child(pid_t *pid) {
+    if (*pid > 0) {
+        while (waitpid(*pid, NULL, 0) < 0 && errno == EINTR) {}
+    }
+}
+
 __attribute__((noinline))
 static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
-                              int verbose) {
+                              uint64_t child_stack, int verbose) {
     /* We only support fork-like clone (SIGCHLD) and posix_spawn-like
      * clone (CLONE_VM|CLONE_VFORK|SIGCHLD) */
     int is_vfork = (flags & LINUX_CLONE_VFORK) != 0;
+    uint64_t vfork_stack __attribute__((cleanup(release_vfork_stack))) = 0;
+    if (is_vfork && (g->shm_fd < 0 || g->is_rosetta))
+        return -LINUX_ENOSYS;
+
+    int64_t child_guest_pid = proc_alloc_pid();
+    if (child_guest_pid < 0) return -LINUX_EAGAIN;
+    int use_shm = g->shm_fd >= 0 && !g->is_rosetta;
+    ipc_memory_snapshot_t *memory_snapshot
+        __attribute__((cleanup(release_memory_snapshot))) =
+            capture_memory_snapshot(g, use_shm, is_vfork);
+    if (!memory_snapshot) {
+        hl_trace(HL_TRACE_FORK, "snapshot failed errno=%d", errno);
+        return linux_errno();
+    }
+    const guest_t *vm = &memory_snapshot->state;
 
     if (verbose)
         fprintf(stderr, "hl: clone(flags=0x%llx, vfork=%d)\n",
@@ -1620,65 +1880,54 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
 
     /* Close child's end of socketpair in parent */
     close(sock_fds[1]);
+    pid_t pending_child __attribute__((cleanup(reap_unregistered_child))) = child_host_pid;
     int ipc_sock = sock_fds[0];
-
-    /* Step 4: Assign guest PID to child */
-    int64_t child_guest_pid = proc_alloc_pid();
 
     /* Step 5: Serialize state to child */
 
-    /* Determine if we can use the COW (shm) fast path.
-     * If shm_fd >= 0, we freeze a snapshot via MAP_PRIVATE and send the
-     * shm fd to the child. Otherwise fall back to region-by-region copy. */
-    /* Use COW fork when the guest has file-backed shared memory.
+    /* Use a file snapshot when the guest has file-backed shared memory.
      * Disabled for rosetta (x86_64) mode: rosetta's JIT runtime maintains
      * process-local state (TLS, code caches, slab allocators) that can't
      * survive a snapshot — the child's rosetta would resume with the parent's
      * stale JIT state, causing corrupted translations. The legacy IPC path
      * copies only semantic memory regions, allowing rosetta to reinitialize
      * its JIT cleanly in the child. */
-    int use_shm = (g->shm_fd >= 0) && !g->is_rosetta;
+    if (hl_trace_on(HL_TRACE_FORK))
+        hl_trace(HL_TRACE_FORK, "clone flags=0x%llx child_host=%d memory=%s",
+                 (unsigned long long)flags, child_host_pid,
+                 is_vfork ? "shared" : use_shm ? "snapshot" : "copy");
 
-    /* Note: we do NOT remap the parent to MAP_PRIVATE here. The parent
-     * stays on MAP_SHARED — its vCPU continues writing to the shared file.
-     * The child maps MAP_PRIVATE, getting a COW snapshot.
-     *
-     * This is safe because: the IPC is synchronous — the child maps
-     * MAP_PRIVATE before the parent's vCPU resumes. After that, the
-     * child's COW pages are frozen (child writes are private, parent
-     * writes to MAP_SHARED don't affect COW'd child pages).
-     *
-     * We previously tried remapping the parent to MAP_PRIVATE here, but
-     * that breaks HVF: hv_vm_map caches the host VA→PA mapping, and
-     * MAP_FIXED remap invalidates it. The parent's vCPU then reads stale
-     * memory, causing corrupted syscall data (EFAULT on writev). */
+    /* MAP_PRIVATE of a live MAP_SHARED file is not a fork snapshot:
+     * untouched pages still observe the parent's later writes. APFS gives
+     * the child its own backing without remapping the parent's HVF memory,
+     * and that backing can also support nested fork/vfork. */
 
     /* Header */
     ipc_header_t hdr = {
         .magic = IPC_MAGIC_HEADER,
         .version = IPC_VERSION,
-        .ipa_bits = g->ipa_bits,
-        .has_shm = (uint32_t)use_shm,
+        .ipa_bits = vm->ipa_bits,
+        .has_shm = is_vfork ? 2 : (uint32_t)use_shm,
         .child_pid = child_guest_pid,
         .parent_pid = proc_get_pid(),
-        .guest_size = g->guest_size,
-        .brk_base = g->brk_base,
-        .brk_current = g->brk_current,
-        .stack_base = g->stack_base,
-        .stack_top = g->stack_top,
-        .mmap_next = g->mmap_next,
-        .mmap_end = g->mmap_end,
-        .pt_pool_next = g->pt_pool_next,
-        .ttbr0 = g->ttbr0,
+        .guest_size = vm->guest_size,
+        .brk_base = vm->brk_base,
+        .brk_current = vm->brk_current,
+        .stack_base = vm->stack_base,
+        .stack_top = vm->stack_top,
+        .mmap_next = vm->mmap_next,
+        .mmap_end = vm->mmap_end,
+        .pt_pool_next = vm->pt_pool_next,
+        .ttbr0 = vm->ttbr0,
         /* Rosetta state */
-        .is_rosetta = (uint32_t)g->is_rosetta,
-        .ttbr1 = g->ttbr1,
-        .kbuf_gpa = g->kbuf_gpa,
-        .mmap_rx_next = g->mmap_rx_next,
-        .mmap_rx_end = g->mmap_rx_end,
-        .rosetta_guest_base = g->rosetta_guest_base,
-        .rosetta_va_base    = g->rosetta_va_base,
-        .rosetta_size       = g->rosetta_size,
+        .is_rosetta = (uint32_t)vm->is_rosetta,
+        .ttbr1 = vm->ttbr1,
+        .kbuf_gpa = vm->kbuf_gpa,
+        .mmap_rx_next = vm->mmap_rx_next,
+        .mmap_rx_end = vm->mmap_rx_end,
+        .rosetta_guest_base = vm->rosetta_guest_base,
+        .rosetta_va_base    = vm->rosetta_va_base,
+        .rosetta_size       = vm->rosetta_size,
     };
     if (ipc_write_all(ipc_sock, &hdr, sizeof(hdr)) < 0) {
         fprintf(stderr, "hl: clone: failed to send header\n");
@@ -1686,9 +1935,20 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         return -LINUX_ENOMEM;
     }
 
+    int allocator_fd = proc_pid_allocator_export();
+    int allocator_sent = allocator_fd >= 0
+        ? send_fds(ipc_sock, &allocator_fd, 1) : -1;
+    if (allocator_fd >= 0) close(allocator_fd);
+    if (allocator_sent < 0) {
+        fprintf(stderr, "hl: clone: failed to send PID allocator\n");
+        close(ipc_sock);
+        return -LINUX_ENOMEM;
+    }
+
     /* COW path: send shm fd to child via SCM_RIGHTS */
     if (use_shm) {
-        if (send_fds(ipc_sock, &g->shm_fd, 1) < 0) {
+        int memory_fd = memory_snapshot->memory_fd;
+        if (send_fds(ipc_sock, &memory_fd, 1) < 0) {
             fprintf(stderr, "hl: clone: failed to send shm fd\n");
             close(ipc_sock);
             return -LINUX_ENOMEM;
@@ -1698,7 +1958,8 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     /* Registers -- capture current vCPU state */
     ipc_registers_t regs = {0};
     regs.elr_el1   = vcpu_get_sysreg(vcpu, HV_SYS_REG_ELR_EL1);
-    regs.sp_el0    = vcpu_get_sysreg(vcpu, HV_SYS_REG_SP_EL0);
+    regs.sp_el0    = child_stack ? child_stack :
+                    vcpu_get_sysreg(vcpu, HV_SYS_REG_SP_EL0);
     regs.spsr_el1  = vcpu_get_sysreg(vcpu, HV_SYS_REG_SPSR_EL1);
     regs.vbar_el1  = vcpu_get_sysreg(vcpu, HV_SYS_REG_VBAR_EL1);
     regs.ttbr0_el1 = vcpu_get_sysreg(vcpu, HV_SYS_REG_TTBR0_EL1);
@@ -1708,6 +1969,14 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     regs.cpacr_el1 = vcpu_get_sysreg(vcpu, HV_SYS_REG_CPACR_EL1);
     regs.tpidr_el0 = vcpu_get_sysreg(vcpu, HV_SYS_REG_TPIDR_EL0);
     regs.sp_el1    = vcpu_get_sysreg(vcpu, HV_SYS_REG_SP_EL1);
+    if (is_vfork) {
+        regs.sp_el1 = thread_alloc_sp_el1();
+        vfork_stack = regs.sp_el1;
+        if (!regs.sp_el1) {
+            close(ipc_sock);
+            return -LINUX_EAGAIN;
+        }
+    }
     regs.ttbr1_el1 = vcpu_get_sysreg(vcpu, HV_SYS_REG_TTBR1_EL1);
     for (int i = 0; i < 31; i++)
         regs.x[i] = vcpu_get_gpr(vcpu, (unsigned)i);
@@ -1727,17 +1996,12 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
             return -LINUX_ENOMEM;
         }
     } else {
-        /* Legacy path: enumerate and send used memory regions.
-         * Hold mmap_lock during enumeration to get a consistent snapshot
-         * of the allocator state (brk_current, mmap_next, etc.). Release
-         * before data send to avoid blocking other threads for too long.
-         * Lock order: mmap_lock(1) — acquired before fd_lock(3) below. */
+        /* Legacy path: enumerate from the captured allocator state.
+         * The data still uses the legacy copy path, not an APFS snapshot. */
         #define MAX_USED_REGIONS 16
         used_region_t used[MAX_USED_REGIONS];
         unsigned int shim_sz = proc_get_shim_size();
-        pthread_mutex_lock(&mmap_lock);
-        int nregions = guest_get_used_regions(g, shim_sz, used, MAX_USED_REGIONS);
-        pthread_mutex_unlock(&mmap_lock);
+        int nregions = guest_get_used_regions(vm, shim_sz, used, MAX_USED_REGIONS);
         uint32_t num_regions = (uint32_t)nregions;
         if (ipc_write_all(ipc_sock, &num_regions, sizeof(num_regions)) < 0) {
             close(ipc_sock);
@@ -1749,6 +2013,11 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
                 .offset = used[i].offset,
                 .size = used[i].size,
             };
+            if (hl_trace_on(HL_TRACE_FORK))
+                hl_trace(HL_TRACE_FORK,
+                         "send region=%d offset=0x%llx bytes=%llu",
+                         i, (unsigned long long)rhdr.offset,
+                         (unsigned long long)rhdr.size);
             if (ipc_write_all(ipc_sock, &rhdr, sizeof(rhdr)) < 0) {
                 close(ipc_sock);
                 return -LINUX_ENOMEM;
@@ -1765,6 +2034,12 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
                 }
                 src += chunk;
                 remaining -= chunk;
+                if (hl_trace_on(HL_TRACE_FORK) &&
+                    ((rhdr.size - remaining) % (64 * 1024 * 1024) == 0 ||
+                     remaining == 0))
+                    hl_trace(HL_TRACE_FORK, "sent region=%d bytes=%llu/%llu",
+                             i, (unsigned long long)(rhdr.size - remaining),
+                             (unsigned long long)rhdr.size);
             }
         }
     }
@@ -1777,9 +2052,11 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
      * hundreds of KB and would blow the 512KB default pthread stack if this
      * path were ever reached from a worker vCPU thread. */
     ipc_fd_entry_t *fd_entries = calloc(FD_TABLE_SIZE, sizeof(*fd_entries));
-    int *host_fds_to_send = calloc(FD_TABLE_SIZE, sizeof(*host_fds_to_send));
+    int *host_fds_to_send = calloc((1 + HL_NETLINK_AUX_FDS) * FD_TABLE_SIZE,
+                                  sizeof(*host_fds_to_send));
     /* Track which host_fds were duped (need close) vs passed as-is (STDIO) */
-    int *host_fds_duped = calloc(FD_TABLE_SIZE, sizeof(*host_fds_duped));
+    int *host_fds_duped = calloc((1 + HL_NETLINK_AUX_FDS) * FD_TABLE_SIZE,
+                                sizeof(*host_fds_duped));
     hl_fork_object_record_t *obj_records =
         calloc(FD_TABLE_SIZE, sizeof(*obj_records));
     int32_t *obj_gfds = calloc(FD_TABLE_SIZE, sizeof(*obj_gfds));
@@ -1793,6 +2070,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         int host_fd;
         int dev_index;        /* FD_DEVICE registry index, else -1 */
         hl_open_file_t *of;   /* retained when set; released after use */
+        void *vdir;
     } *scan = calloc(FD_TABLE_SIZE, sizeof(*scan));
     if (!fd_entries || !host_fds_to_send || !host_fds_duped ||
         !obj_records || !obj_gfds || !scan) {
@@ -1807,6 +2085,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     }
     uint32_t num_fds = 0;
     uint32_t num_objects = 0;
+    uint32_t num_seq_states = 0;
 
     /* Pass 1: snapshot the FD table under fd_lock. Nothing here blocks.
      *
@@ -1828,7 +2107,14 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         scan[nscan].dev_index   = (fd_table[i].type == FD_DEVICE)
                                 ? hl_device_node_index(fd_table[i].dir) : -1;
         scan[nscan].of          = NULL;
-        if (fd_table[i].of && hl_oss_fd_needs_recreate(fd_table[i].type)) {
+        if (fd_table[i].type == FD_VIRTUAL_DIR) {
+            scan[nscan].vdir = fd_table[i].dir;
+            hl_vdir_retain(scan[nscan].vdir);
+        }
+        if (fd_table[i].of && (hl_oss_fd_needs_recreate(fd_table[i].type) ||
+                              fd_table[i].type == FD_SEQPACKET ||
+                              fd_table[i].type == FD_NETLINK ||
+                              fd_table[i].of->mmap_fd >= 0)) {
             scan[nscan].of = fd_table[i].of;
             hl_open_file_retain(scan[nscan].of);
         }
@@ -1843,8 +2129,38 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         int was_duped = 0;
         int has_object = 0;
         int recreate_epoll = 0;
+        int mmap_backing = 0;
 
-        if (scan[s].of) {
+        if (scan[s].of && scan[s].type == FD_REGULAR) {
+            int backing = fcntl(scan[s].of->mmap_fd, F_DUPFD_CLOEXEC, 0);
+            host_fd = dup(scan[s].host_fd);
+            hl_open_file_release(scan[s].of);
+            if (backing < 0 || host_fd < 0) {
+                if (backing >= 0) close(backing);
+                if (host_fd >= 0) close(host_fd);
+                continue;
+            }
+            host_fds_to_send[FD_TABLE_SIZE + num_seq_states] = backing;
+            host_fds_duped[FD_TABLE_SIZE + num_seq_states++] = 1;
+            was_duped = 1;
+            mmap_backing = IPC_FD_MMAP_BACKING;
+        } else if (scan[s].type == FD_NETLINK) {
+            int auxiliary[HL_NETLINK_AUX_FDS];
+            int exported = scan[s].of ? hl_netlink_export(scan[s].of, auxiliary) : -1;
+            host_fd = dup(scan[s].host_fd);
+            hl_open_file_release(scan[s].of);
+            if (exported < 0 || host_fd < 0) {
+                if (host_fd >= 0) close(host_fd);
+                if (!exported) for (int j = 0; j < HL_NETLINK_AUX_FDS; j++)
+                    hl_netlink_close_aux(auxiliary[j]);
+                continue;
+            }
+            for (int j = 0; j < HL_NETLINK_AUX_FDS; j++) {
+                host_fds_to_send[FD_TABLE_SIZE + num_seq_states] = auxiliary[j];
+                host_fds_duped[FD_TABLE_SIZE + num_seq_states++] = 1;
+            }
+            was_duped = 1;
+        } else if (scan[s].of && scan[s].type != FD_SEQPACKET) {
             /* OSS / synthetic: export open-file config; do NOT share stream FDs.
              * Take the placeholder fd first — committing num_objects before it
              * could leave an object record with no matching FD entry. */
@@ -1864,6 +2180,24 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
             num_objects++;
             was_duped = 1;
             hl_open_file_release(scan[s].of);
+        } else if (scan[s].type == FD_SEQPACKET) {
+            int state_fd = scan[s].of
+                ? dup(((hl_seqpacket_state_t *)scan[s].of->state)->fd) : -1;
+            host_fd = dup(scan[s].host_fd);
+            hl_open_file_release(scan[s].of);
+            if (state_fd < 0 || host_fd < 0) {
+                if (state_fd >= 0) close(state_fd);
+                if (host_fd >= 0) close(host_fd);
+                continue;
+            }
+            host_fds_to_send[FD_TABLE_SIZE + num_seq_states] = state_fd;
+            host_fds_duped[FD_TABLE_SIZE + num_seq_states++] = 1;
+            was_duped = 1;
+        } else if (scan[s].type == FD_VIRTUAL_DIR) {
+            host_fd = hl_vdir_export(scan[s].vdir);
+            hl_vdir_release(scan[s].vdir);
+            if (host_fd < 0) continue;
+            was_duped = 1;
         } else if (scan[s].type == FD_EPOLL) {
             /* kqueue fds cannot be sent with SCM_RIGHTS on Darwin.  Preserve
              * the 1:1 descriptor framing with a transferable placeholder;
@@ -1896,18 +2230,22 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         else if (recreate_epoll)
             fd_entries[num_fds].pad = IPC_FD_RECREATE_EPOLL;
         else
-            fd_entries[num_fds].pad = has_object ? IPC_FD_HAS_OBJECT : 0;
+            fd_entries[num_fds].pad = has_object ? IPC_FD_HAS_OBJECT : mmap_backing;
         host_fds_to_send[num_fds] = host_fd;
         host_fds_duped[num_fds] = was_duped;
         num_fds++;
     }
     free(scan);
     scan = NULL;
-    int num_host_fds = (int)num_fds; /* 1:1 with fd_entries */
+    memmove(host_fds_to_send + num_fds, host_fds_to_send + FD_TABLE_SIZE,
+            num_seq_states * sizeof(*host_fds_to_send));
+    memmove(host_fds_duped + num_fds, host_fds_duped + FD_TABLE_SIZE,
+            num_seq_states * sizeof(*host_fds_duped));
+    int num_host_fds = (int)(num_fds + num_seq_states);
 
     if (ipc_write_all(ipc_sock, &num_fds, sizeof(num_fds)) < 0) {
-        for (uint32_t fi = 0; fi < num_fds; fi++)
-            if (host_fds_duped[fi]) close(host_fds_to_send[fi]);
+        for (int fi = 0; fi < num_host_fds; fi++)
+            if (host_fds_duped[fi]) hl_netlink_close_aux(host_fds_to_send[fi]);
         free(fd_entries);
         free(host_fds_to_send);
         free(host_fds_duped);
@@ -1919,8 +2257,8 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
 
     if (num_fds > 0) {
         if (ipc_write_all(ipc_sock, fd_entries, num_fds * sizeof(ipc_fd_entry_t)) < 0) {
-            for (uint32_t fi = 0; fi < num_fds; fi++)
-                if (host_fds_duped[fi]) close(host_fds_to_send[fi]);
+            for (int fi = 0; fi < num_host_fds; fi++)
+                if (host_fds_duped[fi]) hl_netlink_close_aux(host_fds_to_send[fi]);
             free(fd_entries);
             free(host_fds_to_send);
             free(host_fds_duped);
@@ -1933,9 +2271,9 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         /* Send host FDs via SCM_RIGHTS */
         if (send_fds(ipc_sock, host_fds_to_send, num_host_fds) < 0) {
             fprintf(stderr, "hl: clone: failed to send fds via SCM_RIGHTS\n");
-            for (uint32_t fi = 0; fi < num_fds; fi++) {
+            for (int fi = 0; fi < num_host_fds; fi++) {
                 if (host_fds_duped[fi])
-                    close(host_fds_to_send[fi]);
+                    hl_netlink_close_aux(host_fds_to_send[fi]);
             }
             free(fd_entries);
             free(host_fds_to_send);
@@ -1948,9 +2286,9 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
 
         /* Close duped fds in parent.  The host_fds_duped[] array
          * tracks which entries were dup()'d (1:1 with fd_entries). */
-        for (uint32_t fi = 0; fi < num_fds; fi++) {
+        for (int fi = 0; fi < num_host_fds; fi++) {
             if (host_fds_duped[fi])
-                close(host_fds_to_send[fi]);
+                hl_netlink_close_aux(host_fds_to_send[fi]);
         }
     }
 
@@ -2059,6 +2397,23 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         free(shm_recs);
     }
 
+    /* External Stage-2 views are not part of the primary RAM snapshot. */
+    {
+        uint32_t count = 0;
+        for (hl_file_map_t *m = vm->file_maps; m; m = m->next) count++;
+        int rc = ipc_write_all(ipc_sock, &count, sizeof(count));
+        for (hl_file_map_t *m = vm->file_maps; rc == 0 && m; m = m->next) {
+            rc = ipc_write_all(ipc_sock, &m->record, sizeof(m->record));
+            if (rc == 0)
+                rc = ipc_write_all(ipc_sock, m->live, m->record.length / 4096);
+            if (rc == 0) rc = send_fds(ipc_sock, &m->fd, 1);
+        }
+        if (rc < 0) {
+            close(ipc_sock);
+            return -LINUX_ENOMEM;
+        }
+    }
+
     /* Sysroot path (for dynamic linker library resolution) */
     char sysroot_ipc[LINUX_PATH_MAX] = {0};
     const char *sr = proc_get_sysroot();
@@ -2097,13 +2452,13 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     }
 
     /* Semantic region tracking */
-    uint32_t num_guest_regions = (uint32_t)g->nregions;
+    uint32_t num_guest_regions = (uint32_t)vm->nregions;
     if (ipc_write_all(ipc_sock, &num_guest_regions, sizeof(num_guest_regions)) < 0) {
         close(ipc_sock);
         return -LINUX_ENOMEM;
     }
     if (num_guest_regions > 0) {
-        if (ipc_write_all(ipc_sock, g->regions,
+        if (ipc_write_all(ipc_sock, vm->regions,
                           num_guest_regions * sizeof(guest_region_t)) < 0) {
             close(ipc_sock);
             return -LINUX_ENOMEM;
@@ -2113,13 +2468,13 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     /* VA aliases (for rosetta high-VA mappings).
      * Without these, fork children in rosetta mode can't resolve
      * high virtual addresses via guest_ptr/read/write. */
-    uint32_t num_aliases = (uint32_t)g->naliases;
+    uint32_t num_aliases = (uint32_t)vm->naliases;
     if (ipc_write_all(ipc_sock, &num_aliases, sizeof(num_aliases)) < 0) {
         close(ipc_sock);
         return -LINUX_ENOMEM;
     }
     if (num_aliases > 0) {
-        if (ipc_write_all(ipc_sock, g->va_aliases,
+        if (ipc_write_all(ipc_sock, vm->va_aliases,
                           num_aliases * sizeof(guest_va_alias_t)) < 0) {
             close(ipc_sock);
             return -LINUX_ENOMEM;
@@ -2127,13 +2482,13 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     }
 
     /* Preannounced regions (rosetta /proc/self/maps entries) */
-    uint32_t num_preannounced = (uint32_t)g->npreannounced;
+    uint32_t num_preannounced = (uint32_t)vm->npreannounced;
     if (ipc_write_all(ipc_sock, &num_preannounced, sizeof(num_preannounced)) < 0) {
         close(ipc_sock);
         return -LINUX_ENOMEM;
     }
     if (num_preannounced > 0) {
-        if (ipc_write_all(ipc_sock, g->preannounced,
+        if (ipc_write_all(ipc_sock, vm->preannounced,
                           num_preannounced * sizeof(guest_region_t)) < 0) {
             close(ipc_sock);
             return -LINUX_ENOMEM;
@@ -2161,32 +2516,34 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         }
     }
 
-    /* Sentinel */
+    /* Do not let a child start running if we cannot retain its status. */
+    int slot = proc_reserve_child();
+    if (slot < 0) {
+        close(ipc_sock);
+        return -LINUX_EAGAIN;
+    }
     uint32_t sentinel = IPC_MAGIC_SENTINEL;
     if (ipc_write_all(ipc_sock, &sentinel, sizeof(sentinel)) < 0) {
+        proc_publish_child(slot, 0, 0);
         close(ipc_sock);
         return -LINUX_ENOMEM;
     }
 
-    close(ipc_sock);
-
     /* After COW fork: parent stays on MAP_SHARED (no remap was done).
      * The shm fd is kept open so subsequent forks can also use COW.
-     * The child has its own MAP_PRIVATE view of the same file. */
+     * The child has its own snapshot, or shares backing only for vfork. */
 
     /* Step 6: Record child in process table */
-    proc_register_child(child_host_pid, child_guest_pid);
+    proc_publish_child(slot, child_host_pid, child_guest_pid);
+    pending_child = 0;
 
-    /* Step 7: For CLONE_VFORK, wait until child exits or execs.
-     * Since we can't detect exec, just wait for child to exit for now.
-     * This is correct for posix_spawn: child execs immediately. */
+    /* The child holds IPC open only while it shares our address space.
+     * Exec detaches RAM before closing it; exit closes it during teardown. */
     if (is_vfork) {
-        int status;
-        waitpid(child_host_pid, &status, 0);
-
-        /* Mark as exited in process table */
-        proc_mark_child_exited(child_host_pid, status);
+        char byte;
+        while (read(ipc_sock, &byte, 1) < 0 && errno == EINTR) {}
     }
+    close(ipc_sock);
 
     if (verbose)
         fprintf(stderr, "hl: clone: child pid=%lld (host=%d)\n",
@@ -2198,6 +2555,11 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
 int64_t sys_clone(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
                   uint64_t child_stack, uint64_t ptid_gva,
                   uint64_t tls, uint64_t ctid_gva, int verbose) {
+    /* There is no Linux namespace implementation behind these flags.
+     * Accepting them creates an ordinary child while claiming isolation. */
+    if (flags & UINT64_C(0x7e020000))
+        return -LINUX_EPERM;
+
     /* CLONE_THREAD: create a new thread in the same VM (not a new process).
      * Must stay a thin dispatcher — see sys_clone_fork comment about stack. */
     if (flags & LINUX_CLONE_THREAD) {
@@ -2208,10 +2570,10 @@ int64_t sys_clone(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     /* CLONE_VM without CLONE_THREAD: create an in-process VM-clone child.
      * Used by Rosetta's two-process JIT: the inferior shares guest memory
      * but has a separate TID and is waitable via wait4/ptrace. */
-    if ((flags & LINUX_CLONE_VM) && !(flags & LINUX_CLONE_THREAD)) {
+    if ((flags & LINUX_CLONE_VM) && !(flags & LINUX_CLONE_VFORK)) {
         return sys_clone_vm(vcpu, g, flags, child_stack,
                             ptid_gva, tls, ctid_gva, verbose);
     }
 
-    return sys_clone_fork(vcpu, g, flags, verbose);
+    return sys_clone_fork(vcpu, g, flags, child_stack, verbose);
 }

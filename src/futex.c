@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* futex.c — Linux futex emulation for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -20,6 +21,8 @@
 #include "syscall.h"      /* LINUX_E*, linux_timespec_t */
 #include "syscall_proc.h" /* proc_get_pid (fallback TID for PI futex) */
 #include "thread.h"       /* current_thread, guest_tid (for PI futex TID) */
+#include "file_mmap.h"
+#include "trace.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -71,6 +74,7 @@ uint64_t futex_interrupt_epoch(void) {
 #define FUTEX_WAIT_BITSET     9
 #define FUTEX_WAKE_BITSET    10
 #define FUTEX_PRIVATE_FLAG  128
+#define FUTEX_CLOCK_REALTIME 256
 #define FUTEX_CMD_MASK      0x7F
 
 #define FUTEX_BITSET_MATCH_ANY 0xFFFFFFFFU
@@ -138,10 +142,12 @@ void futex_init(void) {
 
 /* Convert a Linux guest timespec to an absolute struct timespec deadline.
  * For FUTEX_WAIT (relative timeout), adds the duration to the current time.
- * For FUTEX_WAIT_BITSET (absolute timeout), uses the value directly.
+ * Absolute monotonic deadlines are translated to the realtime clock used by
+ * pthread_cond_timedwait on macOS.
  * Returns 0 on success, -1 if the guest pointer is invalid. */
 static int futex_make_deadline(guest_t *g, uint64_t timeout_gva,
-                                int is_absolute, struct timespec *out) {
+                                int is_absolute, int is_realtime,
+                                struct timespec *out) {
     linux_timespec_t lts;
     if (guest_read(g, timeout_gva, &lts, sizeof(lts)) < 0)
         return -1;
@@ -149,6 +155,20 @@ static int futex_make_deadline(guest_t *g, uint64_t timeout_gva,
     if (is_absolute) {
         out->tv_sec  = (time_t)lts.tv_sec;
         out->tv_nsec = (long)lts.tv_nsec;
+        if (!is_realtime) {
+            struct timespec monotonic, realtime;
+            clock_gettime(CLOCK_MONOTONIC, &monotonic);
+            clock_gettime(CLOCK_REALTIME, &realtime);
+            out->tv_sec += realtime.tv_sec - monotonic.tv_sec;
+            out->tv_nsec += realtime.tv_nsec - monotonic.tv_nsec;
+            if (out->tv_nsec < 0) {
+                out->tv_sec--;
+                out->tv_nsec += 1000000000L;
+            } else if (out->tv_nsec >= 1000000000L) {
+                out->tv_sec++;
+                out->tv_nsec -= 1000000000L;
+            }
+        }
     } else {
         /* Relative: add to current CLOCK_REALTIME (pthread_cond_timedwait
          * uses CLOCK_REALTIME by default on macOS) */
@@ -167,7 +187,7 @@ static int futex_make_deadline(guest_t *g, uint64_t timeout_gva,
 /* FUTEX_WAIT / FUTEX_WAIT_BITSET: atomically check word == val, then sleep. */
 static int64_t futex_wait(guest_t *g, uint64_t uaddr, uint32_t expected,
                            uint64_t timeout_gva, uint32_t bitset,
-                           int is_absolute) {
+                           int is_absolute, int is_realtime) {
     if (bitset == 0) return -LINUX_EINVAL;
 
     unsigned idx = futex_hash(uaddr);
@@ -177,7 +197,8 @@ static int64_t futex_wait(guest_t *g, uint64_t uaddr, uint32_t expected,
     int has_timeout = (timeout_gva != 0);
     struct timespec deadline;
     if (has_timeout) {
-        if (futex_make_deadline(g, timeout_gva, is_absolute, &deadline) < 0)
+        if (futex_make_deadline(g, timeout_gva, is_absolute, is_realtime,
+                                &deadline) < 0)
             return -LINUX_EFAULT;
     }
 
@@ -605,7 +626,8 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
     int has_timeout = (timeout_gva != 0);
     struct timespec deadline;
     if (has_timeout) {
-        if (futex_make_deadline(g, timeout_gva, /*is_absolute=*/1, &deadline) < 0)
+        if (futex_make_deadline(g, timeout_gva, /*is_absolute=*/1,
+                                /*is_realtime=*/1, &deadline) < 0)
             return -LINUX_EFAULT;
     }
 
@@ -852,11 +874,22 @@ static int64_t futex_unlock_pi(guest_t *g, uint64_t uaddr) {
 int64_t sys_futex(guest_t *g, uint64_t uaddr, int op, uint32_t val,
                   uint64_t timeout_gva, uint64_t uaddr2, uint32_t val3) {
     int cmd = op & FUTEX_CMD_MASK;
+    /* The current queue backend is process-local. Expose actual shared
+     * mapping use, rather than diagnosing every non-private libc probe. */
+    if (!(op & FUTEX_PRIVATE_FLAG) && hl_trace_on(HL_TRACE_SYS) &&
+        hl_file_mmap_resolve(g, uaddr, NULL)) {
+        static _Atomic unsigned shared_notes;
+        if (atomic_fetch_add(&shared_notes, 1) < 32)
+            hl_trace(HL_TRACE_SYS,
+                     "futex shared mapping addr=0x%llx op=0x%x val=%u timeout=%d",
+                     (unsigned long long)uaddr, op, val, timeout_gva != 0);
+    }
 
     switch (cmd) {
     case FUTEX_WAIT:
         return futex_wait(g, uaddr, val, timeout_gva,
-                          FUTEX_BITSET_MATCH_ANY, /*is_absolute=*/0);
+                          FUTEX_BITSET_MATCH_ANY, /*is_absolute=*/0,
+                          /*is_realtime=*/0);
 
     case FUTEX_WAKE:
         return futex_wake(uaddr, val, FUTEX_BITSET_MATCH_ANY);
@@ -878,7 +911,8 @@ int64_t sys_futex(guest_t *g, uint64_t uaddr, int op, uint32_t val,
 
     case FUTEX_WAIT_BITSET:
         return futex_wait(g, uaddr, val, timeout_gva,
-                          val3, /*is_absolute=*/1);
+                          val3, /*is_absolute=*/1,
+                          (op & FUTEX_CLOCK_REALTIME) != 0);
 
     case FUTEX_WAKE_BITSET:
         return futex_wake(uaddr, val, val3);

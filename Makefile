@@ -1,3 +1,4 @@
+# Modified by hanger-source on 2026-12-23 for Linux App on HL.
 # Self-documenting Makefile for hl — aarch64-linux ELF executor on macOS
 #
 # Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -36,15 +37,6 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "unk
 # either direction cannot reuse a stale generated header.
 VERSION_STAMP := $(BUILD_DIR)/.version-$(subst /,_,$(VERSION))
 
-# GNU objcopy for Mach-O → raw binary.  The clang wrapper in newer nixpkgs
-# shadows binutils' objcopy with llvm-objcopy, which doesn't handle
-# Mach-O -O binary correctly.  GNU_OBJCOPY is set by the nix flake.
-ifdef GNU_OBJCOPY
-  OBJCOPY := $(GNU_OBJCOPY)
-else
-  OBJCOPY ?= objcopy
-endif
-
 # Cross-compiler prefix (only used when GUEST_TEST_BINARIES is unset)
 CROSS ?= aarch64-unknown-linux-musl-
 
@@ -82,12 +74,12 @@ SRC_DIR := src
 HL_SRCS := $(addprefix $(SRC_DIR)/,hl.c guest.c elf.c syscall.c \
            syscall_fs.c syscall_io.c syscall_poll.c syscall_fd.c \
            syscall_inotify.c syscall_time.c syscall_sys.c \
-           syscall_shm.c \
+           syscall_shm.c file_mmap.c \
            syscall_proc.c proc_emulation.c syscall_exec.c \
            fork_ipc.c syscall_signal.c syscall_net.c stack.c \
            thread.c futex.c vdso.c crash_report.c rosetta.c \
            gdb_stub.c trace.c syscall_stats.c fd_object.c vfs.c device.c \
-           audio.c audio_oss.c audio_coreaudio.c app_open.c)
+           audio.c audio_oss.c audio_coreaudio.c app_open.c seqpacket.c netlink.c)
 HL_HDRS := $(addprefix $(SRC_DIR)/,guest.h elf.h syscall.h \
            syscall_internal.h syscall_fs.h syscall_io.h \
            syscall_poll.h syscall_fd.h syscall_inotify.h \
@@ -97,7 +89,7 @@ HL_HDRS := $(addprefix $(SRC_DIR)/,guest.h elf.h syscall.h \
            thread.h futex.h vdso.h crash_report.h rosetta.h \
            gdb_stub.h trace.h syscall_stats.h fd_object.h vfs.h device.h \
            audio.h audio_oss.h linux_oss_abi.h app_open.h fd_digest.h \
-           aot_format.h)
+           aot_format.h seqpacket.h file_mmap.h netlink.h)
 
 # ── Default target ─────────────────────────────────────────────────
 .DEFAULT_GOAL := help
@@ -134,7 +126,7 @@ $(BUILD_DIR)/shim.o: $(SRC_DIR)/shim.S | $(BUILD_DIR)
 
 $(BUILD_DIR)/shim.bin: $(BUILD_DIR)/shim.o
 	@printf "$(GREEN)▸ Creating binary$(RESET) shim.bin\n"
-	$(OBJCOPY) -O binary $< $@
+	xcrun segedit $< -extract __TEXT __text $@
 
 ## Generate shim_blob.h from shim.bin (C byte array)
 $(BUILD_DIR)/shim_blob.h: $(BUILD_DIR)/shim.bin
@@ -153,8 +145,7 @@ hl: $(BUILD_DIR)/hl
 $(BUILD_DIR)/vdso_guest_bin.h: src/vdso_guest.S | $(BUILD_DIR)
 	@printf "$(GREEN)▸ Assembling$(RESET) guest vDSO text\n"
 	clang -arch arm64 -c -o $(BUILD_DIR)/vdso_guest.o src/vdso_guest.S
-	$(if $(GNU_OBJCOPY),$(GNU_OBJCOPY),objcopy) -O binary -j .text \
-		$(BUILD_DIR)/vdso_guest.o $(BUILD_DIR)/vdso_guest.bin
+	xcrun segedit $(BUILD_DIR)/vdso_guest.o -extract __TEXT __text $(BUILD_DIR)/vdso_guest.bin
 	cd $(BUILD_DIR) && xxd -i vdso_guest.bin > vdso_guest_bin.h
 
 $(BUILD_DIR)/hl: $(HL_SRCS) $(HL_HDRS) $(BUILD_DIR)/shim_blob.h $(BUILD_DIR)/version.h \
@@ -163,7 +154,7 @@ $(BUILD_DIR)/hl: $(HL_SRCS) $(HL_HDRS) $(BUILD_DIR)/shim_blob.h $(BUILD_DIR)/ver
 	clang $(CFLAGS) -DHL_HAVE_COREAUDIO=1 \
 		-I$(BUILD_DIR) -I$(SRC_DIR) \
 		-o $@ $(HL_SRCS) \
-		-framework Hypervisor -framework AudioToolbox -framework CoreAudio \
+		-framework Hypervisor -framework AudioToolbox -framework CoreAudio -lresolv \
 		-arch arm64
 	@printf "$(GREEN)▸ Signing$(RESET) hl\n"
 	codesign --entitlements $(ENTITLEMENTS) -f -s "$(SIGN_IDENTITY)" $@

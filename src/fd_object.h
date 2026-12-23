@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* fd_object.h — Ref-counted open-file descriptions and FD ops core
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -46,6 +47,8 @@ typedef struct guest guest_t;
 #define FD_OSS_DSP      12
 #define FD_OSS_MIXER    13
 #define FD_DEVICE       14
+#define FD_SEQPACKET    15
+#define FD_NETLINK      16
 
 typedef int hl_fd_kind_t;
 
@@ -104,6 +107,8 @@ struct hl_open_file {
     void *state;
     uint64_t mount_id;
     char *guest_path_hint;
+    /* HVF pinning handle for a read-only shared file; never a guest alias. */
+    int mmap_fd;
 };
 
 /* Per-descriptor object: table ownership + active syscall refs.
@@ -171,6 +176,9 @@ void hl_fd_free_dir(int type, void *dir);
 /* Synthetic-dir (FD_VIRTUAL_DIR) refcount, shared across dup. */
 void hl_vdir_release(void *p);
 void hl_vdir_retain(void *p);
+int hl_vdir_export(const void *p);
+/* Consumes the transferred backing fd, including on failure. */
+void *hl_vdir_import(int host_fd);
 
 /* Dup helpers: new descriptor sharing open-file; host dup of alias. */
 int hl_fd_dup(int oldfd);

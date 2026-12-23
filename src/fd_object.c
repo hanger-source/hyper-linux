@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* fd_object.c — Ref-counted open-file descriptions and FD ops core
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -56,6 +57,7 @@ hl_open_file_t *hl_open_file_create(hl_fd_kind_t kind,
     of->ops = ops;
     atomic_store(&of->status_flags, status_flags);
     of->state = state;
+    of->mmap_fd = -1;
     return of;
 }
 
@@ -68,6 +70,7 @@ void hl_open_file_release(hl_open_file_t *of) {
     if (!of) return;
     unsigned prev = atomic_fetch_sub(&of->refcount, 1);
     if (prev == 1) {
+        if (of->mmap_fd >= 0) close(of->mmap_fd);
         if (of->ops && of->ops->destroy)
             of->ops->destroy(of);
         free(of->guest_path_hint);

@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* test-shm.c — SysV shared memory (shmget/shmat/shmdt/shmctl)
  *
  * The whole SysV SHM implementation shipped with no test at all. This
@@ -54,12 +55,17 @@ int main(void) {
         }
     }
 
-    TEST("shmctl(IPC_STAT) reports the size");
+    TEST("shmctl(IPC_STAT) reports guest ownership, permissions and size");
     {
         struct shmid_ds ds;
         memset(&ds, 0, sizeof(ds));
         if (shmctl(id, IPC_STAT, &ds) != 0)
             FAILF("shmctl IPC_STAT: %s", strerror(errno));
+        else if (ds.shm_perm.uid != geteuid() || ds.shm_perm.gid != getegid() ||
+                 ds.shm_perm.cuid != geteuid() || ds.shm_perm.cgid != getegid())
+            FAIL("incorrect SysV owner or creator");
+        else if ((ds.shm_perm.mode & 0777) != 0600)
+            FAIL("incorrect SysV mode");
         else if (ds.shm_segsz >= SEG_SIZE) PASS();
         else FAILF("segsz %llu < %d", (unsigned long long)ds.shm_segsz, SEG_SIZE);
     }
@@ -409,6 +415,36 @@ int main(void) {
                 FAIL("detached window still readable — stale alias onto RAM");
             else PASS();
         }
+    }
+
+    /* Qt removes an attached private segment before X11 takes its own
+     * attachment. Fork forces a second, independent host shmat in hl. */
+    TEST("private IPC_RMID allows late attachment until final detach");
+    {
+        int seg = shmget(IPC_PRIVATE, 1, IPC_CREAT | 0600);
+        char *p = seg < 0 ? (void *)-1 : shmat(seg, NULL, 0);
+        struct shmid_ds info;
+        int ok = p != (void *)-1;
+        if (ok) {
+            *p = 'A';
+            ok = shmat(seg, p, SHM_REMAP) == (void *)-1 && errno == EINVAL;
+        }
+        if (seg < 0 || shmctl(seg, IPC_RMID, NULL)) ok = 0;
+        if (ok) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                if (*p != 'A') _exit(2);
+                *p = 'B';
+                _exit(shmdt(p) == 0 ? 0 : 3);
+            }
+            int st = -1;
+            ok = pid > 0 && waitpid(pid, &st, 0) == pid && st == 0 &&
+                 *p == 'B' && shmctl(seg, IPC_STAT, &info) == 0 &&
+                 (info.shm_perm.mode & SHM_DEST);
+        }
+        if (p != (void *)-1 && shmdt(p) != 0) ok = 0;
+        if (ok && shmat(seg, NULL, 0) == (void *)-1) PASS();
+        else FAIL("private segment lifetime or aliasing mismatch");
     }
 
     TEST("shmctl(IPC_RMID)");

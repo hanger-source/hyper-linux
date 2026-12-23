@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* test-vdso-time.c — Verify vDSO gettimeofday/clock_gettime without SVC storm
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -7,6 +8,7 @@
  * should show ~0 SYS_gettimeofday / SYS_clock_gettime if vDSO works.
  * Also checks monotonicity and basic coherence.
  */
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +20,25 @@
 
 static long long ts_ns(const struct timespec *t) {
     return (long long)t->tv_sec * 1000000000LL + t->tv_nsec;
+}
+
+/* glibc and musl can encode a guest TID, including for the caller.
+ * Compare with the standard thread clock inside a non-leader thread. */
+static void *check_cpu_clock(void *unused) {
+    (void)unused;
+    struct timespec before, value, after, resolution;
+    clockid_t tid_clock, pid_clock;
+    if (pthread_getcpuclockid(pthread_self(), &tid_clock) ||
+        clock_getcpuclockid(getpid(), &pid_clock) ||
+        clock_getres(pid_clock, &resolution) ||
+        clock_gettime(pid_clock, &value) ||
+        clock_getres(tid_clock, &resolution) ||
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &before) ||
+        clock_gettime(tid_clock, &value) ||
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &after) ||
+        ts_ns(&value) < ts_ns(&before) || ts_ns(&value) > ts_ns(&after))
+        return (void *)1;
+    return NULL;
 }
 
 int main(void) {
@@ -68,6 +89,13 @@ int main(void) {
         return 7;
     }
 
+    pthread_t worker;
+    void *result;
+    if (pthread_create(&worker, NULL, check_cpu_clock, NULL) ||
+        pthread_join(worker, &result) || result) {
+        fprintf(stderr, "dynamic CPU clock mismatch\n");
+        return 8;
+    }
     printf("vdso-time ok loops=%d last_mono=%ld.%09ld cputime_ok\n",
            N, (long)mono1.tv_sec, mono1.tv_nsec);
     return 0;

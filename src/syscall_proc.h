@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* syscall_proc.h — Process state and management for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -27,6 +28,9 @@ void proc_init(void);
 /* Get/set current guest PID and PPID. */
 int64_t proc_get_pid(void);
 int64_t proc_get_ppid(void);
+
+/* Translate a known native peer PID. Zero means outside this process view. */
+int32_t proc_peer_pid(pid_t host_pid);
 
 /* Store shim blob pointer/size (called from hl.c at startup).
  * Avoids #including shim_blob.h in this module. */
@@ -68,6 +72,11 @@ void proc_set_identity(int64_t pid, int64_t ppid);
 /* Allocate next guest PID (called from sys_clone). */
 int64_t proc_alloc_pid(void);
 
+/* Fork IPC keeps one shared PID/TID allocator. Export returns an owned fd;
+ * import consumes its fd on success and failure. */
+int proc_pid_allocator_export(void);
+int proc_pid_allocator_import(int fd);
+
 /* Store the sysroot path for dynamic linker library resolution.
  * When set, absolute library paths (e.g. /lib/libc.so) are prefixed
  * with this path. Pass NULL to clear. */
@@ -83,22 +92,10 @@ const char *proc_get_sysroot(void);
 
 /* ---------- Process table (for fork/clone children) ---------- */
 
-#define PROC_TABLE_SIZE 64
-
-typedef struct {
-    int     active;     /* 1 if slot is in use */
-    pid_t   host_pid;   /* macOS process ID of child hl instance */
-    int64_t guest_pid;  /* Guest-visible PID assigned to child */
-    int     exited;     /* 1 if child has exited */
-    int     exit_status;/* wait status (as returned by waitpid) */
-} proc_entry_t;
-
-/* Register a child process in the process table.
- * Returns 0 on success, -1 if the table is full. */
-int proc_register_child(pid_t host_pid, int64_t guest_pid);
-
-/* Mark a child as exited by host PID (for CLONE_VFORK wait). */
-void proc_mark_child_exited(pid_t host_pid, int status);
+/* Reserve a wait slot before releasing the fork child. Publish only after
+ * its snapshot is complete. A zero host_pid cancels the reservation. */
+int proc_reserve_child(void);
+void proc_publish_child(int slot, pid_t host_pid, int64_t guest_pid);
 
 /* ---------- ptrace ---------- */
 

@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* syscall_signal.c — Signal delivery for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -13,6 +14,7 @@
  * Reference: Linux arch/arm64/kernel/signal.c
  */
 #include "syscall_signal.h"
+#include "hv_util.h"        /* HV_CHECK */
 #include "syscall.h"        /* LINUX_E* errno constants */
 #include "syscall_fd.h"     /* signalfd_notify */
 #include "syscall_poll.h"   /* wakeup_pipe_signal */
@@ -25,6 +27,9 @@
 #include <pthread.h>
 #include <time.h>
 #include <sys/time.h>
+
+/* Darwin's signal.h (via hv_util.h) aliases this Linux ABI field. */
+#undef sa_handler
 
 /* ---------- Signal state (module-level, process-wide) ---------- */
 static signal_state_t sig_state;
@@ -40,6 +45,7 @@ static signal_state_t sig_state;
  * Both are guarded by sig_lock. */
 static int64_t sig_target_tid[LINUX_NSIG + 1];
 static int32_t sig_si_code[LINUX_NSIG + 1];
+static linux_siginfo_t pending_child_info;
 
 /* ---------- Per-thread pending fault info ----------
  * When a synchronous fault (BRK, segfault, etc.) needs to deliver a signal,
@@ -190,9 +196,23 @@ void signal_queue(int signum) {
     signal_queue_directed(signum, 0, LINUX_SI_USER);
 }
 
-void signal_queue_directed(int signum, int64_t target_tid, int si_code) {
+int signal_child_autoreap(void) {
+    pthread_mutex_lock(&sig_lock);
+    const linux_sigaction_t *act = &sig_state.actions[LINUX_SIGCHLD - 1];
+    int discard = act->sa_handler == LINUX_SIG_IGN ||
+                  (act->sa_flags & LINUX_SA_NOCLDWAIT);
+    pthread_mutex_unlock(&sig_lock);
+    return discard;
+}
+
+static void queue_signal(int signum, int64_t target_tid, int si_code,
+                         const linux_siginfo_t *child) {
     if (signum < 1 || signum > LINUX_NSIG) return;
     pthread_mutex_lock(&sig_lock);
+    if (child && sig_state.actions[LINUX_SIGCHLD - 1].sa_handler == LINUX_SIG_IGN) {
+        pthread_mutex_unlock(&sig_lock);
+        return;
+    }
     int was_pending = (sig_state.pending & sig_bit(signum)) != 0;
     sig_state.pending |= sig_bit(signum);
     /* RT signals: increment queue count (multiple instances tracked) */
@@ -208,6 +228,7 @@ void signal_queue_directed(int signum, int64_t target_tid, int si_code) {
     if (!was_pending) {
         sig_target_tid[signum] = target_tid;
         sig_si_code[signum] = si_code;
+        if (child) pending_child_info = *child;
     } else if (sig_target_tid[signum] != target_tid) {
         sig_target_tid[signum] = 0;
         /* Deliberately keep the already-pending instance's si_code. There is
@@ -228,7 +249,7 @@ void signal_queue_directed(int signum, int64_t target_tid, int si_code) {
     /* Force all vCPUs out of hv_vcpu_run() so the signal can be
      * delivered promptly — even if the guest is in a tight loop
      * with no syscalls. Each vCPU's CANCELED handler will check
-     * signal_pending() and call signal_deliver(). */
+     * signal_pending() and call signal_deliver_preempted(). */
     thread_interrupt_all();
 
     /* hv_vcpus_exit() only cancels hv_vcpu_run(); a thread parked in a host
@@ -236,6 +257,14 @@ void signal_queue_directed(int signum, int64_t target_tid, int si_code) {
      * waiting indefinitely returns and reaches its delivery point. Without
      * this a directed signal to such a thread is never observed. */
     wakeup_pipe_signal();
+}
+
+void signal_queue_directed(int signum, int64_t target_tid, int si_code) {
+    queue_signal(signum, target_tid, si_code, NULL);
+}
+
+void signal_queue_child(const linux_siginfo_t *info) {
+    queue_signal(LINUX_SIGCHLD, 0, info->si_code, info);
 }
 
 void signal_set_fault_info(int si_code, uint64_t addr, uint64_t esr) {
@@ -771,7 +800,10 @@ static void build_sigcontext_reserved(uint8_t *reserved, uint64_t esr,
     memset(reserved + off, 0, 8);
 }
 
-int signal_deliver(hv_vcpu_t vcpu, guest_t *g, int *exit_code) {
+/* An HVC returns through the shim's eret. A canceled vCPU stopped in
+ * EL0 resumes at its live PC, without going through that return path. */
+static int deliver_signal(hv_vcpu_t vcpu, guest_t *g, int *exit_code,
+                          const uint64_t *live_pstate) {
     pthread_mutex_lock(&sig_lock);
     uint64_t *blocked = thread_blocked_ptr();
     uint64_t *saved_ptr = thread_saved_blocked_ptr();
@@ -845,17 +877,23 @@ int signal_deliver(hv_vcpu_t vcpu, guest_t *g, int *exit_code) {
     for (int i = 0; i < 31; i++)
         hv_vcpu_get_reg(vcpu, HV_REG_X0 + i, &saved_regs[i]);
     hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, &saved_sp);
-    hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &saved_pc);
-    hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, &saved_pstate);
+    if (live_pstate) {
+        HV_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_PC, &saved_pc));
+        saved_pstate = *live_pstate;
+    } else {
+        hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &saved_pc);
+        hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, &saved_pstate);
+    }
 
     /* 2. Build the rt_sigframe */
     linux_rt_sigframe_t frame;
     memset(&frame, 0, sizeof(frame));
 
-    /* siginfo — fault signals use si_code/si_addr from pending_fault;
-     * non-fault signals use SI_USER with si_pid. */
+    /* A kernel-generated SIGCHLD describes the child, not the sender. */
     frame.info.si_signo = signum;
-    if (pending_fault.valid) {
+    if (signum == LINUX_SIGCHLD && delivered_si_code > 0) {
+        frame.info = pending_child_info;
+    } else if (pending_fault.valid) {
         frame.info.si_code = pending_fault.si_code;
         /* si_addr overlaps si_pid/si_uid at offset 16 in the siginfo union.
          * On aarch64-linux, si_addr is a 64-bit pointer occupying both
@@ -948,9 +986,13 @@ int signal_deliver(hv_vcpu_t vcpu, guest_t *g, int *exit_code) {
 
     /* 4. Redirect vCPU to signal handler */
     hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL0, frame_sp);
-    hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, act->sa_handler);
-    /* SPSR_EL1: EL0t (user mode) */
-    hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, 0);
+    if (live_pstate) {
+        HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_PC, act->sa_handler));
+        HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0));
+    } else {
+        hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, act->sa_handler);
+        hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, 0);
+    }
 
     /* X0 = signal number */
     hv_vcpu_set_reg(vcpu, HV_REG_X0, (uint64_t)signum);
@@ -999,6 +1041,20 @@ int signal_deliver(hv_vcpu_t vcpu, guest_t *g, int *exit_code) {
 
     pthread_mutex_unlock(&sig_lock);
     return 1;
+}
+
+int signal_deliver(hv_vcpu_t vcpu, guest_t *g, int *exit_code) {
+    return deliver_signal(vcpu, g, exit_code, NULL);
+}
+
+int signal_deliver_preempted(hv_vcpu_t vcpu, guest_t *g, int *exit_code) {
+    uint64_t pstate;
+    HV_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_CPSR, &pstate));
+    /* The EL1 shim may have only partially saved or restored the GPRs.
+     * Leave the signal queued until a safe delivery point. */
+    if (pstate & 0xf)
+        return 0;
+    return deliver_signal(vcpu, g, exit_code, &pstate);
 }
 
 /* ---------- rt_sigreturn ---------- */

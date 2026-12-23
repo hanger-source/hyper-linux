@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* test-sysinfo.c — Test process/system info syscalls (Batch 2)
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -81,10 +82,13 @@ int main(void) {
         cpu_set_t set;
         CPU_ZERO(&set);
         if (sched_getaffinity(0, sizeof(set), &set) == 0) {
-            /* Should have at least 1 CPU */
             int count = CPU_COUNT(&set);
-            if (count >= 1) PASS();
-            else FAIL("no CPUs in affinity mask");
+            long online = sysconf(_SC_NPROCESSORS_ONLN);
+            /* Programs sizing a pool to half the online CPUs need at
+             * least one worker. Check both independent query paths. */
+            if (count != online) FAIL("online and affinity CPU counts disagree");
+            else if (online / 2 == 0) FAIL("half-size worker pool is empty");
+            else PASS();
         } else FAIL("sched_getaffinity failed");
     }
 
