@@ -707,10 +707,6 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
         proc_set_cmdline(argc, argv_const);
     }
 
-    /* For an app with registered images, use the resolved executable.
-     * In particular, a shebang runs the interpreter until its next exec. */
-    proc_host_exec(proc_host_images()->count ? path : guest_path, &elf_info);
-
     /* Step 10: Set vCPU state for new process */
     uint64_t entry_ipa = guest_ipa(g, entry_point);
     uint64_t sp_ipa    = guest_ipa(g, sp);

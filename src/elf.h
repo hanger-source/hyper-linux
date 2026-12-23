@@ -1,4 +1,3 @@
-/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* elf.h — ELF64 parser and loader for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -89,10 +88,6 @@ typedef struct {
 #define ELF_MAX_SEGMENTS 16
 
 typedef struct {
-    /* Identity of the opened image, independent of guest aliases. */
-    uint64_t device;
-    uint64_t inode;
-
     /* From ELF header */
     uint64_t entry;        /* e_entry: program entry point */
     uint16_t e_type;       /* ET_EXEC or ET_DYN */

@@ -34,8 +34,6 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
-#include <sys/param.h>
-#include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -412,102 +410,6 @@ const unsigned char *proc_get_shim_blob(void) {
 unsigned int proc_get_shim_size(void) {
     return shim_blob_size;
 }
-
-/* p_comm is the name of the Mach-O that was spawned. p_name and the
- * process title can also follow a successful execve inside that process.
- * Never use guest strings to select a host executable or pass guest argv
- * (which can contain private data) to the host's process list. */
-static char host_app[NAME_MAX + 1], host_role[NAME_MAX + 1];
-static char host_title[2 * MAXCOMLEN];
-static char *host_args;
-static size_t host_args_len;
-static proc_host_images_t host_images;
-
-/* A launch-time list in profile order. The same ELF can be reached via a
- * bind, a symlink or /proc/self/exe. An unrelated executable can have the
- * same basename, so filenames alone cannot establish package membership. */
-int proc_add_host_image(const char *path) {
-    struct stat st;
-    if (host_images.count >= PROC_MAX_HOST_IMAGES || stat(path, &st) < 0 ||
-        !S_ISREG(st.st_mode))
-        return -1;
-    proc_host_image_t file = {(uint64_t)st.st_dev, (uint64_t)st.st_ino};
-    for (uint32_t i = 0; i < host_images.count; ++i)
-        if (host_images.files[i].device == file.device && host_images.files[i].inode == file.inode)
-            return -1;
-    host_images.files[host_images.count++] = file;
-    return 0;
-}
-
-const proc_host_images_t *proc_host_images(void) { return &host_images; }
-
-int proc_import_host_images(const proc_host_images_t *images) {
-    if (images->count > PROC_MAX_HOST_IMAGES)
-        return -1;
-    host_images = *images;
-    return 0;
-}
-
-static size_t name_bytes(const char *s, size_t limit) {
-    size_t n = strnlen(s, limit);
-    while (n && ((unsigned char)s[n] & 0xc0) == 0x80)
-        n--;
-    return n;
-}
-
-static void update_host_name(void) {
-    /* Leave space for both parts, clipping only at UTF-8 boundaries. */
-    const size_t budget = sizeof(host_title) - 2;
-    size_t app = name_bytes(host_app, budget);
-    size_t role = name_bytes(host_role, budget - (app < 10 ? app : 10));
-    app = name_bytes(host_app, budget - role);
-    snprintf(host_title, sizeof(host_title), "%.*s-%.*s",
-             (int)app, host_app, (int)role, host_role);
-    sysctlbyname("kern.procname", NULL, NULL, host_title, strlen(host_title));
-    setprogname(host_title);
-    pthread_setname_np(host_title);
-    if (host_args_len > strlen(host_title)) {
-        memset(host_args, 0, host_args_len);
-        memcpy(host_args, host_title, strlen(host_title));
-    }
-}
-
-void proc_init_host_name(const char *app, const char *role, int argc, char **argv) {
-    strlcpy(host_app, app, sizeof(host_app));
-    strlcpy(host_role, role, sizeof(host_role));
-    /* Call only after option parsing and copying guest argv. The host
-     * arguments alone have room for APP-ROLE. Leave environ in place. */
-    host_args = argv[0];
-    host_args_len = 0;
-    for (int i = 0; i < argc && argv[i] == host_args + host_args_len; ++i)
-        host_args_len += strlen(argv[i]) + 1;
-    update_host_name();
-}
-
-void proc_host_exec(const char *path, const elf_info_t *image) {
-    if (!host_app[0])
-        return;
-    for (uint32_t i = 0; i < host_images.count; ++i) {
-        const proc_host_image_t *file = &host_images.files[i];
-        if (file->device != image->device || file->inode != image->inode)
-            continue;
-        if (i == 0)
-            strlcpy(host_role, "main", sizeof(host_role));
-        else
-            snprintf(host_role, sizeof(host_role), "helper%u", i);
-        update_host_name();
-        return;
-    }
-    const char *slash = strrchr(path, '/');
-    const char *role = slash ? slash + 1 : path;
-    if (!*role || strpbrk(role, "\r\n\t"))
-        return;
-    strlcpy(host_role, role, sizeof(host_role));
-    update_host_name();
-}
-
-const char *proc_host_app(void) { return host_app[0] ? host_app : NULL; }
-const char *proc_host_role(void) { return host_role; }
 
 void proc_set_elf_path(const char *path) {
     if (path) {
