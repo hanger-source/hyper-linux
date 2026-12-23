@@ -1807,10 +1807,24 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
                     return -LINUX_EPERM;
                 }
                 if (!is_seqpacket(fd)) {
-                    close_seqpacket_states(state_fds);
-                    return -LINUX_EOPNOTSUPP;
+                    /* GDBus sends its own credentials with the initial NUL.
+                     * On connected AF_UNIX streams the kernel already vouches
+                     * for the peer via getpeereid and LOCAL_PEERPID (mapped
+                     * to SO_PEERCRED). Never forward Linux cmsg type 2 as a
+                     * Darwin control message, or accept a claimed identity. */
+                    struct sockaddr_storage peer;
+                    socklen_t len = sizeof(peer);
+                    int type;
+                    socklen_t type_len = sizeof(type);
+                    if (getpeername(host_fd, (struct sockaddr *)&peer, &len) < 0 ||
+                        peer.ss_family != AF_UNIX ||
+                        getsockopt(host_fd, SOL_SOCKET, SO_TYPE, &type, &type_len) < 0 ||
+                        type != SOCK_STREAM) {
+                        close_seqpacket_states(state_fds);
+                        return -LINUX_EOPNOTSUPP;
+                    }
                 }
-                /* The record header already carries these verified values. */
+                /* SEQPACKET carries the verified values in its record header. */
                 lpos += (size_t)((lcmsg_len + 7) & ~7ULL);
                 continue;
             }

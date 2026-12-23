@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* stack.h — Linux initial stack builder for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -28,6 +29,7 @@
 #define AT_EGID    14
 #define AT_HWCAP   16
 #define AT_CLKTCK  17
+#define AT_SECURE  23
 #define AT_RANDOM  25
 #define AT_HWCAP2  26
 #define AT_SYSINFO_EHDR 33

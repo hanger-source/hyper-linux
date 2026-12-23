@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* stack.c — Linux initial stack builder for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -209,7 +210,7 @@ uint64_t build_linux_stack(guest_t *g, uint64_t stack_top,
     str_ptr &= ~15ULL;
     uint64_t sp = str_ptr;
 
-    /* Count auxv entries: base 15 (always) + AT_EXECFN (always) +
+    /* Count auxv entries: base 16 (always) + AT_EXECFN (always) +
      * AT_BASE (always, matching Linux kernel — see commit ba0b177) +
      * optional AT_SYSINFO_EHDR + optional AT_EXECFD.
      * Each auxv entry = 2 words. Plus AT_NULL = 2 words.
@@ -217,17 +218,17 @@ uint64_t build_linux_stack(guest_t *g, uint64_t stack_top,
      * Plus envp_null(1) + envp_ptrs(envc) + argv_null(1) +
      * argv_ptrs(argc) + argc(1).
      *
-     * Base auxv: 15 entries = 30 words, AT_NULL = 2 words = 32.
+     * Base auxv: 16 entries = 32 words, AT_NULL = 2 words = 34.
      * Always: AT_EXECFN = +2, AT_BASE = +2.
      * Optional: AT_SYSINFO_EHDR (if vdso_base != 0) = +2,
      *           AT_EXECFD (if execfd >= 0) = +2.
      * Plus envp_null(1) + envp(envc) + argv_null(1) + argv(argc) + argc(1) = 3.
-     * Total = 32 + extra + 3 + envc + argc = 35 + extra + envc + argc.
+     * Total = 34 + extra + 3 + envc + argc = 37 + extra + envc + argc.
      * For 16-byte alignment: total must be even. */
     int extra = 2 + 2;  /* AT_EXECFN + AT_BASE (both always present) */
     if (vdso_base != 0) extra += 2;    /* AT_SYSINFO_EHDR */
     if (execfd >= 0) extra += 2;       /* AT_EXECFD (binfmt_misc binary fd) */
-    int total_entries = 35 + extra + argc + envc;
+    int total_entries = 37 + extra + argc + envc;
     if (total_entries & 1) {
         push_u64(g, &sp, 0);  /* alignment padding */
     }
@@ -245,6 +246,9 @@ uint64_t build_linux_stack(guest_t *g, uint64_t stack_top,
     push_u64(g, &sp, query_hwcap()); push_u64(g, &sp, AT_HWCAP);
     push_u64(g, &sp, query_hwcap2()); push_u64(g, &sp, AT_HWCAP2);
 
+    /* hl never transitions guest credentials on exec. GIO distinguishes an
+     * ordinary process (AT_SECURE=0) from a missing Linux auxv entry. */
+    push_u64(g, &sp, 0); push_u64(g, &sp, AT_SECURE);
     push_u64(g, &sp, 1000); push_u64(g, &sp, AT_EGID);
     push_u64(g, &sp, 1000); push_u64(g, &sp, AT_GID);
     push_u64(g, &sp, 1000); push_u64(g, &sp, AT_EUID);

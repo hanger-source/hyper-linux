@@ -24,6 +24,32 @@ static hl_vfs_t g_vfs;
 static pthread_mutex_t vfs_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_vfs_inited = 0;
 
+/* A portal is an optional rooted bind. The host owns DIR/grants and only
+ * DIR/view is mounted. Grants are immutable for the life of this session.
+ * Resolve them lazily so an already running process (including a forked
+ * child) can use a new selection without inheriting the user's home. */
+typedef struct document_grant {
+    const hl_mount_t *portal;
+    char token[33];
+    hl_mount_t item;
+    hl_mount_t staging;
+    struct document_grant *next;
+} document_grant_t;
+
+static document_grant_t *documents;
+static pthread_mutex_t documents_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned document_count;
+
+static void clear_documents(void) {
+    /* Called only during process initialization/reset, like the VFS table. */
+    while (documents) {
+        document_grant_t *p = documents;
+        documents = p->next;
+        free(p);
+    }
+    document_count = 0;
+}
+
 hl_vfs_t *hl_vfs_get(void) {
     if (!g_vfs_inited) hl_vfs_init_defaults();
     return &g_vfs;
@@ -44,6 +70,7 @@ void hl_vfs_init_defaults(void) {
 
 void hl_vfs_reset(void) {
     pthread_mutex_lock(&vfs_lock);
+    clear_documents();
     memset(&g_vfs, 0, sizeof(g_vfs));
     g_vfs.mode = HL_FS_LEGACY;
     snprintf(g_vfs.cwd, sizeof(g_vfs.cwd), "/");
@@ -210,9 +237,26 @@ int hl_vfs_add_bind(const char *guest_prefix, const char *host_path,
     return 0;
 }
 
+static int portal_bind(const char *guest, const char *host) {
+    char root[HL_VFS_PATH_MAX], view[HL_VFS_PATH_MAX];
+    struct stat st;
+    if (!*guest || guest[1] == '\0' || guest[strlen(guest) - 1] == '/' ||
+        strstr(guest, "//") || strstr(guest, "/.") || !realpath(host, root) ||
+        stat(root, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+        (st.st_mode & 0077)) return -1;
+    const char *names[] = {"grants", "view"};
+    for (int i = 0; i < 2; ++i) {
+        if (snprintf(view, sizeof(view), "%s/%s", root, names[i]) >= (int)sizeof(view) ||
+            lstat(view, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+            (st.st_mode & 0077)) return -1;
+    }
+    return hl_vfs_add_bind(guest, view, HL_MOUNT_RO | HL_MOUNT_PORTAL);
+}
+
 /* Accept "HOST:GUEST" (host path may contain ':') by splitting on the last
  * ':' that introduces an absolute guest path, or the legacy "GUEST=HOST".
- * An optional ":ro" suffix makes the mount read-only.
+ * A ":ro" suffix makes the mount read-only. ":portal" selects a document
+ * directory with a read-only index and explicit per-entry permissions.
  *
  * The HOST:GUEST form is tried FIRST. Testing '=' first meant a host path
  * containing '=' (legal on macOS) silently took the other branch — with the
@@ -230,6 +274,9 @@ int hl_vfs_parse_bind_arg(const char *arg) {
     if (sl > 3 && strcmp(spec + sl - 3, ":ro") == 0) {
         flags |= HL_MOUNT_RO;
         spec[sl - 3] = '\0';
+    } else if (sl > 7 && strcmp(spec + sl - 7, ":portal") == 0) {
+        flags |= HL_MOUNT_PORTAL;
+        spec[sl - 7] = '\0';
     }
 
     char host[HL_VFS_PATH_MAX], guest[HL_VFS_PATH_MAX];
@@ -243,10 +290,12 @@ int hl_vfs_parse_bind_arg(const char *arg) {
         host[hlen] = '\0';
         if (snprintf(guest, sizeof(guest), "%s", colon + 1) >= (int)sizeof(guest))
             return -1;
+        if (flags & HL_MOUNT_PORTAL) return portal_bind(guest, host);
         return hl_vfs_add_bind(guest, host, flags);
     }
 
     /* GUEST=HOST */
+    if (flags & HL_MOUNT_PORTAL) return -1;
     const char *eq = strchr(spec, '=');
     if (eq && eq != spec) {
         size_t glen = (size_t)(eq - spec);
@@ -259,6 +308,105 @@ int hl_vfs_parse_bind_arg(const char *arg) {
     }
 
     return -1;
+}
+
+/* A grant record is a mode byte followed by the canonical absolute target,
+ * with no NUL or line delimiters. The name and access mode always come from
+ * the host. A guest-provided path can select a token, never a host prefix. */
+static document_grant_t *load_document(const hl_mount_t *portal, const char *token) {
+    char record[HL_VFS_PATH_MAX + 1], name[HL_VFS_PATH_MAX];
+    if (document_count >= 4096) return NULL;
+    const char *slash = strrchr(portal->host_path, '/');
+    if (!slash || strcmp(slash, "/view") ||
+        snprintf(name, sizeof(name), "%.*s/grants/%s",
+                 (int)(slash - portal->host_path), portal->host_path, token) >= (int)sizeof(name))
+        return NULL;
+    int fd = open(name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return NULL;
+    struct stat st;
+    ssize_t n = -1;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+        !(st.st_mode & 0077) && st.st_size >= 3 && st.st_size < (off_t)sizeof(record))
+        n = read(fd, record, sizeof(record));
+    close(fd);
+    if (n < 3 || n != st.st_size || n >= (ssize_t)sizeof(record) ||
+        memchr(record, 0, (size_t)n) || record[1] != '/') return NULL;
+    record[n] = 0;
+    const char *target = record + 1, *leaf = strrchr(target, '/') + 1;
+    int folder = record[0] == 'd' || record[0] == 'D';
+    if ((!folder && record[0] != 'r' && record[0] != 'w') ||
+        !*leaf || !strcmp(leaf, ".") || !strcmp(leaf, "..")) return NULL;
+    document_grant_t *p = calloc(1, sizeof(*p));
+    if (!p) return NULL;
+    p->portal = portal;
+    strlcpy(p->token, token, sizeof(p->token));
+    hl_mount_t *slot = &p->staging, *item = &p->item;
+    int gl = snprintf(slot->guest_prefix, sizeof(slot->guest_prefix), "%s/%s",
+                      portal->guest_prefix, token);
+    int hl = snprintf(slot->host_path, sizeof(slot->host_path), "%s/%s",
+                      portal->host_path, token);
+    int il = snprintf(item->guest_prefix, sizeof(item->guest_prefix), "%s/%s",
+                      slot->guest_prefix, leaf);
+    if (gl < 0 || hl < 0 || il < 0 || gl >= HL_VFS_PATH_MAX ||
+        hl >= HL_VFS_PATH_MAX || il >= HL_VFS_PATH_MAX ||
+        lstat(slot->host_path, &st) || !S_ISDIR(st.st_mode)) {
+        free(p);
+        return NULL;
+    }
+    slot->guest_len = (size_t)gl;
+    item->guest_len = (size_t)il;
+    strlcpy(item->host_path, target, sizeof(item->host_path));
+    item->flags = folder ? HL_MOUNT_FOLDER : HL_MOUNT_DOCUMENT;
+    if (record[0] == 'r' || record[0] == 'd') item->flags |= HL_MOUNT_RO;
+    /* QSaveFile and similar writers create a temporary sibling and rename
+     * it into place. Leave such siblings in the private staging directory.
+     * Only that slot and its selected save target may exchange files. */
+    slot->flags = HL_MOUNT_FOLDER | (record[0] == 'w' ? 0 : HL_MOUNT_RO);
+    item->id = HL_VFS_MAX_MOUNTS + 2ULL * ++document_count;
+    slot->id = item->id + (record[0] != 'w');
+    p->next = documents;
+    documents = p;
+    return p;
+}
+
+static int document_mount(const hl_mount_t **mount, const char *path) {
+    const hl_mount_t *portal = *mount;
+    if (!path[portal->guest_len]) return 0;
+    const char *id = path + portal->guest_len + 1;
+    if (strspn(id, "0123456789abcdef") != 32 || (id[32] && id[32] != '/'))
+        return -LINUX_ENOENT;
+    char token[33];
+    memcpy(token, id, 32);
+    token[32] = 0;
+    pthread_mutex_lock(&documents_lock);
+    document_grant_t *p = documents;
+    while (p && (p->portal != portal || strcmp(token, p->token))) p = p->next;
+    if (!p) p = load_document(portal, token);
+    pthread_mutex_unlock(&documents_lock);
+    if (!p) return -LINUX_ENOENT;
+    if (!id[32]) {
+        *mount = &p->staging;
+        return 0;
+    }
+    const hl_mount_t *item = &p->item;
+    size_t len = item->guest_len;
+    if (strncmp(path, item->guest_prefix, len) || (path[len] && path[len] != '/')) {
+        *mount = &p->staging;
+        return 0;
+    }
+    if (path[len] && (item->flags & HL_MOUNT_DOCUMENT)) return -LINUX_ENOTDIR;
+    struct stat st;
+    if (lstat(item->host_path, &st) == 0) {
+        if ((item->flags & HL_MOUNT_FOLDER) ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode))
+            return -LINUX_EACCES;
+    } else if (errno != ENOENT || (item->flags & (HL_MOUNT_RO | HL_MOUNT_FOLDER))) {
+        return -LINUX_ENOENT;
+    }
+    char real[HL_VFS_PATH_MAX];
+    if (!canonicalize_partial(item->host_path, real, sizeof(real)) || strcmp(real, item->host_path))
+        return -LINUX_EACCES;
+    *mount = item;
+    return 0;
 }
 
 /* Longest-prefix mount lookup. */
@@ -506,12 +654,12 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
                       int follow_final_symlink, int create_mode,
                       hl_vfs_resolve_t *out) {
     if (!guest_path || !out) return -LINUX_EFAULT;
+    memset(out, 0, sizeof(*out));
     /* Linux returns ENOENT for an empty pathname on every path syscall.
      * join_path() left it as the CWD, so rmdir("") removed the guest's
      * working directory and open("") returned a directory fd.
      * AT_EMPTY_PATH callers are handled before they reach the resolver. */
     if (guest_path[0] == '\0') return -LINUX_ENOENT;
-    memset(out, 0, sizeof(*out));
 
     hl_vfs_t *v = hl_vfs_get();
 
@@ -554,6 +702,11 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
     int links = 0;
     while (links < HL_VFS_MAX_SYMLINKS) {
         const hl_mount_t *m = find_mount(v, out->guest_abs);
+        if (m && (m->flags & HL_MOUNT_PORTAL)) {
+            out->via_portal = 1;
+            int rc = document_mount(&m, out->guest_abs);
+            if (rc < 0) return rc;
+        }
         out->mount = m;
         if (!m) {
             /* "/" and the interior directories leading to a mount must
@@ -628,7 +781,10 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
          * canonicalized in hl_vfs_add_bind(), so this is a plain prefix
          * test. A parent that does not exist yet cannot have been
          * subverted, so a realpath() failure is not treated as an escape. */
-        if (!path_within_mount(out->host_path, out->host_parent, m->host_path)) {
+        /* A new save target has no inode yet. document_mount verified the
+         * exact canonical name and never permits children of a file. */
+        if (!(m->flags & HL_MOUNT_DOCUMENT) &&
+            !path_within_mount(out->host_path, out->host_parent, m->host_path)) {
             out->phase = 3; /* containment */
             if (hl_trace_on(HL_TRACE_FS))
                 hl_trace(HL_TRACE_FS,
@@ -704,6 +860,18 @@ int hl_vfs_host_to_guest(const char *host_path, char *guest_out, size_t out_sz) 
             best_len = hl;
         }
     }
+    /* Reverse resolution is also used by *at() calls on a selected dirfd. */
+    pthread_mutex_lock(&documents_lock);
+    for (const document_grant_t *p = documents; p; p = p->next) {
+        const hl_mount_t *m = &p->item;
+        size_t len = strlen(m->host_path);
+        if (len > best_len && !strncmp(host_path, m->host_path, len) &&
+            (!host_path[len] || (host_path[len] == '/' && (m->flags & HL_MOUNT_FOLDER)))) {
+            best = m;
+            best_len = len;
+        }
+    }
+    pthread_mutex_unlock(&documents_lock);
     if (!best) return -1;
     const char *suffix = host_path + best_len;
     if (*suffix == '/') suffix++;
@@ -818,6 +986,7 @@ void hl_vfs_fork_export(hl_vfs_t *dst) {
 void hl_vfs_fork_import(const hl_vfs_t *src) {
     if (!src) return;
     pthread_mutex_lock(&vfs_lock);
+    clear_documents();
     g_vfs = *src;
     g_vfs_inited = 1;
     pthread_mutex_unlock(&vfs_lock);

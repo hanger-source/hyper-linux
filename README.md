@@ -1,3 +1,4 @@
+<!-- Modified by hanger-source on 2026-12-23 for Linux App on HL. -->
 # hl — Run Linux ELF Binaries on macOS Apple Silicon
 
 `hl` core only. AppKit X and runnable applications live in public sibling
@@ -57,6 +58,27 @@ hl --fs-mode=legacy --audio-backend null ./test-program
 
 # Category traces: HL_TRACE=fs,fd,dev,audio,proc,fork,sys
 ```
+
+### Session documents in this fork
+
+[Linux App on HL](https://github.com/hanger-source/linux-app-on-hl/tree/main/portal)
+uses `--isolated --bind "$session/documents:/run/doc:portal"`. A trusted host
+picker owns this private directory and its two mode-0700 subdirectories,
+`view` and `grants`. Bind only the portal. Keep the parent and `grants` out of
+all guest mounts.
+
+For each selection the host creates `view/<token>/` and an immutable
+mode-0600 file `grants/<token>`. A token is 32 lowercase hex digits. Each
+record contains one mode byte followed by the canonical absolute host
+path with no terminator. The modes are `r` for a read-only file, `w` for
+a save target, and `d` or `D` for a read-only or writable directory tree.
+The guest uses `/run/doc/<token>/<basename>`. For a save, temporary siblings
+stay in the session until renamed onto the chosen path. Atomic replacement
+requires the destination and staging directory to share a filesystem.
+
+The resolver discovers grants during access, including after the application
+has started. Use a fresh directory per session and retire it after all guest
+processes exit. A guest must never supply or edit its own grant records.
 
 ## Requirements
 
@@ -135,6 +157,7 @@ hl [options] <elf-binary> [args...]
 | `--sysroot PATH` | Musl/glibc sysroot for dynamically-linked binaries |
 | `--fs-mode legacy\|rooted` | Filesystem namespace mode (default: rooted) |
 | `--bind HOST:GUEST` | Add a rooted-mode bind; accepts `:ro` and `GUEST=HOST` |
+| `--bind DIR:GUEST:portal` | Mount a session's document view and resolve approved selections on demand |
 | `--guest-home PATH` | Set the guest home used by application profiles |
 | `--guest-cwd PATH` | Set the initial rooted-mode virtual working directory |
 | `--isolated` | Disable the automatic `$HOME` bind and default guest CWD |

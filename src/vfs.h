@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* vfs.h — Deterministic guest VFS: mounts, virtual CWD, path resolver
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -28,6 +29,9 @@ typedef enum hl_mount_flags {
     HL_MOUNT_NOEXEC   = 1u << 1,
     HL_MOUNT_NOSUID   = 1u << 2,
     HL_MOUNT_VIRTUAL  = 1u << 3, /* /dev, /proc synthetic */
+    HL_MOUNT_PORTAL   = 1u << 4, /* read-only index of host document grants */
+    HL_MOUNT_DOCUMENT = 1u << 5, /* one selected regular file, never its parent */
+    HL_MOUNT_FOLDER   = 1u << 6, /* one selected directory tree */
 } hl_mount_flags_t;
 
 typedef struct hl_mount {
@@ -55,6 +59,7 @@ typedef struct hl_vfs_resolve {
     char leaf[256];
     const hl_mount_t *mount;
     int is_virtual;
+    int via_portal; /* never retry an ungranted document as a sysroot library */
     int phase; /* for tracing */
 } hl_vfs_resolve_t;
 

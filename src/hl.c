@@ -1,3 +1,4 @@
+/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
 /* hl.c — Run aarch64-linux and x86_64-linux ELF binaries on macOS Apple Silicon
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -194,7 +195,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[arg_start], "--bind") == 0 &&
                    arg_start + 1 < argc) {
             if (hl_vfs_parse_bind_arg(argv[arg_start + 1]) < 0) {
-                fprintf(stderr, "hl: invalid --bind %s (use HOST:GUEST or GUEST=HOST)\n",
+                fprintf(stderr, "hl: invalid --bind %s (use HOST:GUEST[:ro|:portal] or GUEST=HOST)\n",
                         argv[arg_start + 1]);
                 return 1;
             }

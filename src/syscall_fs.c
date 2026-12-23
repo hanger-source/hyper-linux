@@ -175,7 +175,7 @@ static int resolve_path_for_op_ex(int dirfd, const char *guest_path,
         if (rc < 0) {
             /* Dynamic linker probes absolute nix RPATHs outside binds.
              * Fall back to --sysroot /lib/basename for library loads. */
-            if (guest_path[0] == '/' && !create_mode) {
+            if (!r.via_portal && guest_path[0] == '/' && !create_mode) {
                 char tmp[LINUX_PATH_MAX];
                 const char *sr = resolve_sysroot_path(guest_path, tmp,
                                                       sizeof(tmp));
@@ -205,6 +205,9 @@ static int resolve_path_for_op_ex(int dirfd, const char *guest_path,
         }
         if (r.mount && (r.mount->flags & (HL_MOUNT_RO | HL_MOUNT_VIRTUAL)) && create_mode)
             return -LINUX_EROFS;
+        if (r.mount && (r.mount->flags & HL_MOUNT_FOLDER) && create_mode &&
+            !strcmp(r.host_path, r.mount->host_path))
+            return -LINUX_EBUSY;  /* the selected directory itself is a mount */
         snprintf(out_buf, out_sz, "%s", r.host_path);
         *out_path = out_buf;
         if (out_mount) *out_mount = r.mount;
@@ -578,6 +581,8 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
      * closes the rename-swap TOCTOU that string+realpath checking could not
      * (H5). Set in the non-virtual mount branch below. */
     int beneath_rootfd = -1;
+    int via_portal = 0;
+    int single_document = 0;
 
     /* O_CREAT|O_EXCL never follows a final symlink on Linux: the point of
      * O_EXCL is that an existing name — symlink included — fails with
@@ -591,11 +596,12 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
     if (hl_vfs_mode() == HL_FS_ROOTED) {
         hl_vfs_resolve_t r;
         int rc = hl_vfs_resolve_at(dirfd, path, follow_final, create_mode, &r);
+        via_portal = r.via_portal;
         if (rc < 0) {
             /* Absolute nix-store / loader paths often fall outside binds.
              * Fall back to --sysroot basename resolution so dynamic
              * binaries (e.g. xmms) can open libgtk-1.2.so.0 etc. */
-            if (path[0] == '/' && !create_mode) {
+            if (!via_portal && path[0] == '/' && !create_mode) {
                 const char *sr = resolve_sysroot_path(path, sysroot_buf,
                                                       sizeof(sysroot_buf));
                 if (sr != path) {
@@ -631,13 +637,16 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
             return -LINUX_ENOENT;
         }
         if (r.mount && (r.mount->flags & (HL_MOUNT_RO | HL_MOUNT_VIRTUAL)) &&
-            (linux_flags & (LINUX_O_WRONLY | LINUX_O_RDWR | LINUX_O_CREAT)))
+            (linux_flags & (LINUX_O_WRONLY | LINUX_O_RDWR | LINUX_O_CREAT | LINUX_O_TRUNC)))
             return -LINUX_EROFS;
+        single_document = r.mount && (r.mount->flags & HL_MOUNT_DOCUMENT);
         /* Open beneath the mount's canonical root, expressing the path
          * relative to it, so the kernel enforces containment atomically. */
-        if (r.mount && r.mount->host_path[0]) {
+        if (r.mount && r.mount->host_path[0] && !single_document) {
             beneath_rootfd = open(r.mount->host_path,
-                                  O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                                  O_RDONLY | O_DIRECTORY | O_CLOEXEC |
+                                  (via_portal ? O_NOFOLLOW_ANY : 0));
+            if (via_portal && beneath_rootfd < 0) return linux_errno();
             if (beneath_rootfd >= 0) {
                 const char *rel = r.guest_abs + r.mount->guest_len;
                 while (*rel == '/') rel++;
@@ -671,11 +680,14 @@ do_open:
     {
     int flags = translate_open_flags(linux_flags);
     if (beneath_rootfd >= 0) flags |= O_RESOLVE_BENEATH;
+    /* A single-file mount has no guest-visible host parent. Refuse a
+     * symlink in any component, including one replaced during the open. */
+    if (single_document) flags |= O_NOFOLLOW_ANY;
     int host_fd = openat(host_dirfd, open_path, flags, mode);
     int open_errno = errno;
     if (beneath_rootfd >= 0) { close(beneath_rootfd); beneath_rootfd = -1; }
     /* Rooted miss that looked like a host path: try sysroot basename. */
-    if (host_fd < 0 && path[0] == '/' && !create_mode) {
+    if (host_fd < 0 && !via_portal && path[0] == '/' && !create_mode) {
         const char *sr = resolve_sysroot_path(path, sysroot_buf,
                                               sizeof(sysroot_buf));
         if (sr != path) {
@@ -1806,6 +1818,7 @@ int64_t sys_mkdirat(guest_t *g, int dirfd, uint64_t path_gva, int mode) {
     int rr = resolve_path_for_op_ex(dirfd, path, 1, 0, hostbuf, sizeof(hostbuf),
                                  &host_path, &mnt);
     if (rr < 0) return rr;
+    if (mnt && (mnt->flags & HL_MOUNT_DOCUMENT)) return -LINUX_EPERM;
     if (mnt && (mnt->flags & (HL_MOUNT_RO | HL_MOUNT_VIRTUAL))) return -LINUX_EROFS;
     if (mnt && (mnt->flags & HL_MOUNT_VIRTUAL)) return -LINUX_EPERM;
 
@@ -1882,6 +1895,13 @@ int64_t sys_renameat2(guest_t *g, int olddirfd, uint64_t oldpath_gva,
         if (om && nm && om->id != nm->id) return -LINUX_EXDEV;
         if ((om && (om->flags & (HL_MOUNT_RO | HL_MOUNT_VIRTUAL))) || (nm && (nm->flags & (HL_MOUNT_RO | HL_MOUNT_VIRTUAL))))
             return -LINUX_EROFS;
+        if (om && (om->flags & HL_MOUNT_FOLDER) && !strcmp(oh, om->host_path))
+            return -LINUX_EBUSY;
+        if (nm && (nm->flags & HL_MOUNT_DOCUMENT)) {
+            struct stat src;
+            if (lstat(oh, &src) < 0) return linux_errno();
+            if (!S_ISREG(src.st_mode)) return -LINUX_EPERM;
+        }
         host_olddir = host_dirfd_for_op(olddirfd, oldpath);
         host_newdir = host_dirfd_for_op(newdirfd, newpath);
         if (host_olddir == -1 || host_newdir == -1) return -LINUX_EBADF;
@@ -1933,6 +1953,7 @@ int64_t sys_mknodat(guest_t *g, int dirfd, uint64_t path_gva,
     int rr = resolve_path_for_op_ex(dirfd, path, 1, 0, hostbuf, sizeof(hostbuf),
                                  &host_path, &mnt);
     if (rr < 0) return rr;
+    if (mnt && (mnt->flags & HL_MOUNT_DOCUMENT)) return -LINUX_EPERM;
     if (mnt && (mnt->flags & (HL_MOUNT_RO | HL_MOUNT_VIRTUAL))) return -LINUX_EROFS;
 
     int host_dirfd = (hl_vfs_mode() == HL_FS_ROOTED)
@@ -1971,6 +1992,7 @@ int64_t sys_symlinkat(guest_t *g, uint64_t target_gva,
     int rr = resolve_path_for_op_ex(dirfd, linkpath, 1, 0, hostbuf, sizeof(hostbuf),
                                  &host_link, &mnt);
     if (rr < 0) return rr;
+    if (mnt && (mnt->flags & HL_MOUNT_DOCUMENT)) return -LINUX_EPERM;
     if (mnt && (mnt->flags & (HL_MOUNT_RO | HL_MOUNT_VIRTUAL))) return -LINUX_EROFS;
 
     int host_dirfd = (hl_vfs_mode() == HL_FS_ROOTED)
@@ -2008,6 +2030,8 @@ int64_t sys_linkat(guest_t *g, int olddirfd, uint64_t oldpath_gva,
         if (r2 < 0) return r2;
         if (om && nm && om->id != nm->id) return -LINUX_EXDEV;
         if (nm && (nm->flags & (HL_MOUNT_RO | HL_MOUNT_VIRTUAL))) return -LINUX_EROFS;
+        if ((nm && (nm->flags & HL_MOUNT_DOCUMENT)) || (om && (om->flags & HL_MOUNT_DOCUMENT)))
+            return -LINUX_EPERM;
         host_olddir = host_dirfd_for_op(olddirfd, oldpath);
         host_newdir = host_dirfd_for_op(newdirfd, newpath);
         if (host_olddir == -1 || host_newdir == -1) return -LINUX_EBADF;
@@ -2052,6 +2076,8 @@ int64_t sys_faccessat(guest_t *g, int dirfd, uint64_t path_gva,
     int rr = resolve_path_for_op_ex(dirfd, path, 0, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), hostbuf, sizeof(hostbuf),
                                  &check_path, &acc_mnt);
     if (rr < 0) return rr;
+    if ((mode & W_OK) && acc_mnt && (acc_mnt->flags & HL_MOUNT_RO))
+        return -LINUX_EROFS;
 
     int host_dirfd = (hl_vfs_mode() == HL_FS_ROOTED)
         ? host_dirfd_for_resolved()
@@ -2106,9 +2132,31 @@ int64_t sys_truncate(guest_t *g, uint64_t path_gva, int64_t length) {
 
 /* ---------- permissions/ownership ---------- */
 
+/* Opening a file read-only still permits changing its metadata on Darwin.
+ * Recheck the mount for descriptor operations too, including dup'd fds.
+ * A descriptor inherited before a child loaded its grants has no reverse
+ * mapping yet. Never infer permission from an unknown host path. */
+static int metadata_read_only(int host_fd) {
+    if (hl_vfs_mode() != HL_FS_ROOTED) return 0;
+    const hl_vfs_t *v = hl_vfs_get();
+    int i = 0;
+    while (i < v->nmounts && !(v->mounts[i].flags & HL_MOUNT_PORTAL)) i++;
+    if (i == v->nmounts) return 0;
+    struct stat st;
+    if (fstat(host_fd, &st) || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return 0;
+    char host[HL_VFS_PATH_MAX], guest[HL_VFS_PATH_MAX];
+    hl_vfs_resolve_t r;
+    if (fcntl(host_fd, F_GETPATH, host) < 0 ||
+        hl_vfs_host_to_guest(host, guest, sizeof(guest)) ||
+        hl_vfs_resolve_at(LINUX_AT_FDCWD, guest, 1, 0, &r) ||
+        !r.mount || strcmp(r.host_path, host)) return 1;
+    return (r.mount->flags & (HL_MOUNT_RO | HL_MOUNT_VIRTUAL)) != 0;
+}
+
 int64_t sys_fchmod(int fd, uint32_t mode) {
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
+    if (metadata_read_only(host_fd)) return -LINUX_EROFS;
     if (fchmod(host_fd, mode) < 0)
         return linux_errno();
     return 0;
@@ -2198,6 +2246,7 @@ int64_t sys_fchownat(guest_t *g, int dirfd, uint64_t path_gva,
 int64_t sys_fchown(int fd, uint32_t owner, uint32_t group) {
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
+    if (metadata_read_only(host_fd)) return -LINUX_EROFS;
     if (fchown(host_fd, owner, group) < 0)
         return linux_errno();
     return 0;
@@ -2258,6 +2307,7 @@ int64_t sys_utimensat(guest_t *g, int dirfd, uint64_t path_gva,
      * When path is NULL, the caller wants to operate on dirfd itself,
      * so use futimens() instead. */
     if (path_arg == NULL) {
+        if (metadata_read_only(host_dirfd)) return -LINUX_EROFS;
         if (futimens(host_dirfd, times_gva ? ts : NULL) < 0)
             return linux_errno();
     } else {
@@ -2473,6 +2523,7 @@ int64_t sys_fsetxattr(guest_t *g, int fd, uint64_t name_gva,
                       uint64_t value_gva, uint64_t size, int flags) {
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
+    if (metadata_read_only(host_fd)) return -LINUX_EROFS;
 
     char name[256];
     if (guest_read_str(g, name_gva, name, sizeof(name)) < 0)
@@ -2521,6 +2572,7 @@ int64_t sys_flistxattr(guest_t *g, int fd, uint64_t list_gva, uint64_t size) {
 int64_t sys_fremovexattr(guest_t *g, int fd, uint64_t name_gva) {
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
+    if (metadata_read_only(host_fd)) return -LINUX_EROFS;
 
     char name[256];
     if (guest_read_str(g, name_gva, name, sizeof(name)) < 0)
