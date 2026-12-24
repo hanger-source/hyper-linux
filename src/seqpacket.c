@@ -20,9 +20,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 static hl_seqpacket_cred_t identity;
@@ -198,6 +201,69 @@ ssize_t hl_seqpacket_sendmsg(int fd, const struct msghdr *msg, int flags) {
     return hl_pair_sendmsg(fd, msg, flags, true, NULL);
 }
 
+/* Darwin compares SCM_RIGHTS against the *remaining* stream buffer and
+ * returns EMSGSIZE even for one byte on a full socket. A valid control
+ * message that fits an empty queue is backpressure. Never resend after a
+ * partial write: the rights went with the first byte. */
+static ssize_t send_rights(int fd, const struct msghdr *wire, int flags) {
+    ssize_t n = sendmsg(fd, wire, flags);
+    if (n >= 0 || errno != EMSGSIZE) return n;
+    int capacity;
+    socklen_t len = sizeof(capacity);
+    if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &capacity, &len) < 0) return -1;
+    if (capacity <= (int)wire->msg_controllen) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    int mode = fcntl(fd, F_GETFL);
+    if (mode < 0) return -1;
+    if ((flags & MSG_DONTWAIT) || (mode & O_NONBLOCK)) {
+        errno = EAGAIN;
+        return -1;
+    }
+
+    struct timeval timeout;
+    len = sizeof(timeout);
+    if (getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, &len) < 0) return -1;
+    uint64_t limit = (uint64_t)timeout.tv_sec * 1000000000 + timeout.tv_usec * 1000;
+    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    /* A guest close must not remove the filter under a sleeping sender
+     * or redirect the pending write to a recycled descriptor number. */
+    int held = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (held < 0) return -1;
+    int kq = kqueue();
+    if (kq < 0) {
+        int saved = errno;
+        close(held);
+        errno = saved;
+        return -1;
+    }
+    /* Wait for room for the ancillary data AND its first byte, regardless
+     * of the socket's normal low-water mark. Another writer may race us. */
+    struct kevent change, event;
+    EV_SET(&change, held, EVFILT_WRITE, EV_ADD | EV_ONESHOT, NOTE_LOWAT,
+           wire->msg_controllen + 1, NULL);
+    do {
+        struct timespec left;
+        if (limit) {
+            uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) - start;
+            if (elapsed >= limit) { errno = EAGAIN; break; }
+            left.tv_sec = (time_t)((limit - elapsed) / 1000000000);
+            left.tv_nsec = (long)((limit - elapsed) % 1000000000);
+        }
+        int ready = kevent(kq, &change, 1, &event, 1, limit ? &left : NULL);
+        if (ready < 0) break;
+        if (!ready) { errno = EAGAIN; break; }
+        if (event.flags & EV_ERROR) { errno = (int)event.data; break; }
+        n = sendmsg(held, wire, flags | MSG_DONTWAIT);
+    } while (n < 0 && (errno == EMSGSIZE || errno == EAGAIN));
+    int saved = errno;
+    close(kq);
+    close(held);
+    errno = saved;
+    return n;
+}
+
 ssize_t hl_pair_sendmsg(int fd, const struct msghdr *msg, int flags,
                         bool record, const hl_rights_state_t *state) {
     if (flags & MSG_OOB) { errno = EOPNOTSUPP; return -1; }
@@ -286,7 +352,7 @@ ssize_t hl_pair_sendmsg(int fd, const struct msghdr *msg, int flags,
     c->cmsg_level = SOL_SOCKET;
     c->cmsg_type = SCM_RIGHTS;
     memcpy(CMSG_DATA(c), rights, nrights * sizeof(int));
-    ssize_t n = sendmsg(fd, &wire, record ? flags & ~(MSG_EOR | MSG_TRUNC) : flags);
+    ssize_t n = send_rights(fd, &wire, record ? flags & ~(MSG_EOR | MSG_TRUNC) : flags);
     int saved = errno;
     close(payload);
     errno = saved;

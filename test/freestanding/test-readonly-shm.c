@@ -145,11 +145,49 @@ static void check_forward(void) {
     CHECK(alias > 0 && *(volatile int *)alias == 83, "forward lost backing");
 }
 
+/* A full Unix stream must not turn a one-byte descriptor transfer into
+ * a permanent error. The receiver must get the right exactly once. */
+static void check_backpressure(void) {
+    int pair[2];
+    CHECK(call(199, 1, 1 | 0x800, 0, P(pair), 0, 0) == 0, "create nonblocking pair");
+    static char fill[8192];
+    i64 queued = 0, n;
+    while ((n = call(64, pair[0], P(fill), sizeof(fill), 0, 0, 0)) > 0)
+        queued += n;
+    CHECK(queued > 0 && n == -11, "fill stream");
+    i64 map;
+    int ro = (int)create_shared(8, &map);
+    char byte = 'q';
+    struct iov vec = {&byte, 1};
+    struct control ctrl = {20, 1, 1, ro, 0};
+    struct message msg = {0, 0, 0, &vec, 1, &ctrl, sizeof(ctrl), 0, 0};
+    i64 result = call(211, pair[0], P(&msg), 0, 0, 0, 0);
+    CHECK(result != -90, "stream pressure reported EMSGSIZE");
+    CHECK(result == -11, "full stream did not report EAGAIN");
+    while (queued > 0) {
+        n = call(63, pair[1], P(fill), sizeof(fill), 0, 0, 0);
+        CHECK(n > 0 && n <= queued, "drain stream");
+        queued -= n;
+    }
+    CHECK(call(211, pair[0], P(&msg), 0, 0, 0, 0) == 1, "retry after drain");
+    call(57, ro, 0, 0, 0, 0, 0);
+    byte = 0;
+    ctrl = (struct control){0};
+    CHECK(call(212, pair[1], P(&msg), 0, 0, 0, 0) == 1 &&
+          byte == 'q' && ctrl.len == 20 && !msg.flags, "missing stream right");
+    i64 alias = call(222, 0, 8, 1, 1, ctrl.fd, 0);
+    *(volatile int *)map = 67;
+    CHECK(alias > 0 && *(volatile int *)alias == 67 &&
+          call(63, pair[1], P(&byte), 1, 0, 0, 0) == -11,
+          "retry changed or duplicated stream data");
+}
+
 void _start(void);
 void _start(void) {
     check_rights(5); /* SOCK_SEQPACKET */
     check_rights(1); /* SOCK_STREAM */
     check_forward();
+    check_backpressure();
     const char result[] = "unlinked readonly shared backing, fork and SCM_RIGHTS passed\n";
     call(64, 1, P(result), sizeof(result) - 1, 0, 0, 0);
     call(94, 0, 0, 0, 0, 0, 0);

@@ -1,4 +1,4 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* Exercise the actual Darwin record transport, including native fork.
  * SPDX-License-Identifier: Apache-2.0 */
 #include "seqpacket.h"
@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -63,8 +64,46 @@ static void *writer(void *opaque) {
     return NULL;
 }
 
+static void check_blocked_rights(void) {
+    int pair[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    int mode = fcntl(pair[0], F_GETFL);
+    assert(mode >= 0 && fcntl(pair[0], F_SETFL, mode | O_NONBLOCK) == 0);
+    char data[8192] = {0};
+    ssize_t n;
+    size_t queued = 0;
+    while ((n = send(pair[0], data, sizeof(data), 0)) > 0)
+        queued += (size_t)n;
+    assert(queued && errno == EAGAIN);
+    assert(fcntl(pair[0], F_SETFL, mode) == 0);
+    struct timeval timeout = {0, 50000};
+    assert(setsockopt(pair[0], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0);
+    assert(send_record(pair[0], "x", 1, -1) < 0 && errno == EAGAIN);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        close(pair[0]);
+        usleep(20000);
+        while (queued) {
+            n = read(pair[1], data, queued < sizeof(data) ? queued : sizeof(data));
+            assert(n > 0);
+            queued -= (size_t)n;
+        }
+        assert(receive_record(pair[1], data, sizeof(data), 0, NULL, NULL) == 1);
+        _exit(data[0] == 'y' ? 0 : 1);
+    }
+    close(pair[1]);
+    timeout = (struct timeval){2, 0};
+    assert(setsockopt(pair[0], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0);
+    assert(send_record(pair[0], "y", 1, -1) == 1);
+    close(pair[0]);
+    int status;
+    assert(waitpid(child, &status, 0) == child && status == 0);
+}
+
 int main(void) {
     alarm(20);
+    check_blocked_rights();
     int sv[2], pipes[2], flags, passed;
     char buffer[32];
     assert(hl_seqpacket_pair(sv) == 0);
