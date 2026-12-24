@@ -856,6 +856,31 @@ static int64_t sys_mmap_high_va(guest_t *g, uint64_t va, uint64_t length,
 
 static int64_t discard_private_ram(const guest_t *g, void *bytes, size_t size);
 
+/* A fixed anonymous replacement can decommit a scratch buffer between
+ * consecutive frames. Punching a hole in the backing file then faulting
+ * every page back in is expensive. Only clear a bounded, already resident
+ * private mapping in place. Keep reservations and cold ranges sparse.
+ * Residency is just a cost hint: both paths clear every guest byte. */
+static int resident_private_buffer(const guest_t *g, uint64_t off, size_t size) {
+    if (g->shm_fd < 0 || size < BLOCK_2MB || size > 8 * BLOCK_2MB)
+        return 0;
+    const guest_region_t *r = guest_region_find(g, off);
+    if (!r || r->end < off + size || r->display_va ||
+        !(r->prot & LINUX_PROT_WRITE) ||
+        r->flags != (LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS))
+        return 0;
+    const size_t page = (size_t)getpagesize();
+    const size_t start = off & ~(page - 1);
+    const size_t pages = (off + size - start + page - 1) / page;
+    char state[8 * BLOCK_2MB / 4096 + 1];
+    if (pages > sizeof(state) ||
+        mincore((uint8_t *)g->host_base + start, pages * page, state))
+        return 0;
+    for (size_t i = 0; i < pages; i++)
+        if (!(state[i] & MINCORE_INCORE)) return 0;
+    return 1;
+}
+
 /* A new anonymous VMA must read as zero even when it starts PROT_NONE:
  * mprotect() revalidates page-table entries but never refills pages, so
  * whatever the previous mapping left behind would become readable again.
@@ -998,6 +1023,8 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
                                 is_anon ? 0 : (uint64_t)offset, is_anon);
         int shared_rc = hl_file_munmap(g, result_off, result_off + length);
         if (shared_rc < 0) return shared_rc;
+        int clear_resident = is_prot_none && is_anon &&
+            resident_private_buffer(g, result_off, (size_t)length);
         /* Remove any existing region coverage in the fixed range */
         guest_region_remove(g, result_off, result_off + length);
 
@@ -1048,7 +1075,9 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
              * later mprotect() only revalidates the page-table entries, so
              * the bytes of the replaced mapping would become readable
              * again. Start the new anonymous VMA from fresh pages. */
-            if (is_anon) {
+            if (clear_resident) {
+                memset((uint8_t *)g->host_base + result_off, 0, (size_t)length);
+            } else if (is_anon) {
                 int64_t status = fresh_anonymous_pages(g,
                     (uint8_t *)g->host_base + result_off, (size_t)length);
                 if (status < 0) return status;

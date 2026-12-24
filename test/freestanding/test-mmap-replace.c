@@ -86,10 +86,34 @@ static void check_reservation_reuse(void) {
     }
 }
 
+/* Keep both edges inside a host page. Recommit the same hot buffer as
+ * well as a sparse one, and check the complete range after each replace. */
+static void check_large_replacement(void) {
+    const i64 size = 5 * 1024 * 1024;
+    const i64 span = size + 2 * PAGE;
+    i64 base = call(222, 0, span, PROT_RW, MAP_PRIVATE_ANON, -1, 0);
+    CHECK(base > 0, "large mapping failed");
+    volatile unsigned char *p = (void *)(base + PAGE);
+    p[-1] = 19;
+    p[size] = 43;
+    for (int pass = 0; pass < 3; ++pass) {
+        i64 step = pass ? 1 : 128 * PAGE;
+        for (i64 i = 0; i < size; i += step) p[i] = 61;
+        CHECK(call(222, P(p), size, 0, MAP_PRIVATE_ANON | MAP_FIXED, -1, 0) == P(p),
+              "large replacement failed");
+        CHECK(call(226, P(p), size, PROT_RW, 0, 0, 0) == 0,
+              "large recommit failed");
+        CHECK(p[-1] == 19 && p[size] == 43, "large replacement damaged neighbours");
+        CHECK(equal(p, size, 0), "large replacement retained old bytes");
+    }
+    CHECK(call(215, base, span, 0, 0, 0, 0) == 0, "large unmap failed");
+}
+
 void _start(void);
 void _start(void) {
     check_fixed_replacement();
     check_reservation_reuse();
+    check_large_replacement();
     const char result[] = "anonymous replacement and reservation start from zero pages\n";
     call(64, 1, P(result), sizeof(result) - 1, 0, 0, 0);
     call(94, 0, 0, 0, 0, 0, 0);
