@@ -58,7 +58,7 @@ def build(repo, mesa, protocol, sysroot, work):
         sp.run(["/usr/bin/tar", "-xf", "-", "-C", source], stdin=archive.stdout, check=True)
         if archive.wait():
             raise RuntimeError("Cannot extract the pinned Venus source")
-    for name in ("transport", "sync", "memory"):
+    for name in ("transport", "sync", "memory", "angle-msaa"):
         sp.run(["/usr/bin/patch", "-f", "-F", "0", "-p1", "-i", HERE / (name + ".patch")],
                cwd=source, check=True)
     shutil.copyfile(HERE / "shared.c", source / "vtest/vtest_shm.c")

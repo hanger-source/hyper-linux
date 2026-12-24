@@ -35,4 +35,6 @@ export LD_LIBRARY_PATH="/opt/hl-vulkan${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 客户端需要 Linux Vulkan Loader（`libvulkan.so.1`）。在宿主进程设置 `HL_VENUS_STATS=1` 可按 2 的幂次记录实际队列提交批次。用 Linux 端的 `python3.11 -B verify.py` 提交填充命令、等待 GPU 围栏并校验 64 KiB 内容。窗口应用还需检查实际帧内容和前台开销。
 
+对使用 ANGLE 隐式多重采样的应用，可单独给它的宿主服务设置 `HL_VENUS_ANGLE_MSAA=1`。在实测的 Apple M5 Pro 和 MoltenVK 上，带有 `INPUT_ATTACHMENT` 用途的多重采样图像只允许内存类型 0 和 1，ANGLE 却会要求类型 2 的延迟分配内存，导致 `VK_ERROR_FEATURE_NOT_PRESENT`。这个选项仅在检测到对应的 Apple 单堆三类型布局时生效，使设备枚举和资源要求一致地只暴露前两种类型。ANGLE 继续在 GPU 上做多重采样，使用普通设备本地内存，可能增加显存占用。该选项影响连接此服务的所有客户端，默认关闭。
+
 该实现通过共享文件映射和 `VK_EXT_external_memory_host` 共享主机可见内存，要求宿主支持导入页对齐的映射。暂不支持向 Linux 导出 DMA-BUF 或跨设备共享。部署目前依赖本机 Homebrew 的 MoltenVK 和 libepoxy 动态库。

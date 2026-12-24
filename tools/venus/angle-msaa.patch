@@ -1,0 +1,107 @@
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -32,4 +32,5 @@
+
+    VkPhysicalDeviceMemoryProperties memory_properties;
++   uint32_t memory_type_mask;
+    VkPhysicalDeviceIDProperties id_properties;
+    bool is_dma_buf_fd_export_supported;
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -13,4 +13,6 @@
+
+ #ifdef __APPLE__
++#include <stdlib.h>
++#include <string.h>
+ #include <unistd.h>
+ #endif
+@@ -138,4 +140,26 @@
+    VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
+    vkGetPhysicalDeviceMemoryProperties(handle, &physical_dev->memory_properties);
++
++   physical_dev->memory_type_mask = UINT32_MAX;
++#ifdef __APPLE__
++   /* ANGLE's implicit MSAA path requests lazy memory for every transient
++    * attachment if any lazy type exists. MoltenVK excludes that type for
++    * input attachments. Keep real device-local storage and MSAA, without
++    * remapping host indices or changing other clients' device properties. */
++   const char *angle = getenv("HL_VENUS_ANGLE_MSAA");
++   VkPhysicalDeviceMemoryProperties *mem = &physical_dev->memory_properties;
++   if (angle && !strcmp(angle, "1") && physical_dev->properties.vendorID == 0x106b &&
++       mem->memoryHeapCount == 1 && mem->memoryTypeCount == 3 &&
++       mem->memoryTypes[0].propertyFlags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT &&
++       (mem->memoryTypes[1].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
++       mem->memoryTypes[2].propertyFlags == (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++                                            VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)) {
++      mem->memoryTypes[2] = (VkMemoryType){ 0 };
++      mem->memoryTypeCount = 2;
++      physical_dev->memory_type_mask = (1u << mem->memoryTypeCount) - 1u;
++      if (getenv("HL_VENUS_STATS"))
++         fprintf(stderr, "Vulkan ANGLE device-local MSAA\n");
++   }
++#endif
+
+    /* XXX When a VkMemoryType has VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, we
+@@ -624,4 +648,6 @@
+       vkGetPhysicalDeviceMemoryProperties2(args->physicalDevice,
+                                            args->pMemoryProperties);
++      /* Preserve the driver's pNext results, including heap budgets. */
++      args->pMemoryProperties->memoryProperties = physical_dev->memory_properties;
+    }
+ }
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -52,4 +52,6 @@
+    vn_replace_vkGetImageMemoryRequirements_args_handle(args);
+    vk->GetImageMemoryRequirements(args->device, args->image, args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryTypeBits &=
++      dev->physical_device->memory_type_mask;
+ }
+
+@@ -64,4 +66,6 @@
+    vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
+    vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits &=
++      dev->physical_device->memory_type_mask;
+ }
+
+@@ -198,4 +202,6 @@
+    vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
+                                         args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits &=
++      dev->physical_device->memory_type_mask;
+ }
+
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -58,4 +58,6 @@
+    vn_replace_vkGetBufferMemoryRequirements_args_handle(args);
+    vk->GetBufferMemoryRequirements(args->device, args->buffer, args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryTypeBits &=
++      dev->physical_device->memory_type_mask;
+ }
+
+@@ -70,4 +72,6 @@
+    vn_replace_vkGetBufferMemoryRequirements2_args_handle(args);
+    vk->GetBufferMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits &=
++      dev->physical_device->memory_type_mask;
+ }
+
+@@ -143,4 +147,6 @@
+    vk->GetDeviceBufferMemoryRequirements(args->device, args->pInfo,
+                                          args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits &=
++      dev->physical_device->memory_type_mask;
+ }
+
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -416,5 +416,6 @@
+       return;
+
+-   args->pMemoryResourceProperties->memoryTypeBits = mem_fd_props.memoryTypeBits;
++   args->pMemoryResourceProperties->memoryTypeBits =
++      mem_fd_props.memoryTypeBits & dev->physical_device->memory_type_mask;
+
+    VkMemoryResourceAllocationSizePropertiesMESA *alloc_size_props =
