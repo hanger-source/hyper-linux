@@ -45,6 +45,7 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/clonefile.h>
+#include <time.h>
 #include <dirent.h>             /* fdopendir, for DIR* reconstruction in child */
 #include <sys/wait.h>
 #include <mach-o/dyld.h>
@@ -55,7 +56,7 @@
 /* Magic values for IPC frame delimiters */
 #define IPC_MAGIC_HEADER  0x484C464BU  /* "HLFK" */
 #define IPC_MAGIC_SENTINEL 0x484C4F4BU /* "HLOK" */
-#define IPC_VERSION       18           /* v18: receiver-ready rights batches, including file maps */
+#define IPC_VERSION       19           /* v19: high guest RAM at start of backing file */
 #define IPC_FD_HAS_OBJECT 1            /* ipc_fd_entry_t.pad: synthetic open-file follows */
 #define IPC_FD_RECREATE_EPOLL 2        /* ipc_fd_entry_t.pad: epoll state follows */
 #define IPC_FD_MMAP_BACKING 4         /* regular fd has an internal HVF handle */
@@ -71,21 +72,9 @@ int fork_prepare_exec(guest_t *g) {
     if (g->is_rosetta) return 0;
     if (vfork_notify_fd < 0 && g->shm_fd >= 0 &&
         (!inherited_snapshot || thread_active_count() != 1)) return 0;
-    char name[] = "/tmp/hl-exec-XXXXXX";
-    int backing = mkstemp(name);
-    if (backing < 0) return -1;
-    unlink(name);
-    fcntl(backing, F_SETFD, FD_CLOEXEC);
-    if (ftruncate(backing, (off_t)g->guest_size) < 0) {
-        close(backing);
-        return -1;
-    }
-    void *memory = mmap(NULL, g->guest_size, PROT_READ | PROT_WRITE,
-                        MAP_SHARED, backing, 0);
-    if (memory == MAP_FAILED) {
-        close(backing);
-        return -1;
-    }
+    int backing;
+    void *memory = guest_create_backing(g->guest_size, &backing);
+    if (memory == MAP_FAILED) return -1;
     /* The time publisher writes through host_base even in a fork child.
      * Join it before unmapping. The new image starts it after building vDSO.
      * Restore all stage-2 overlays while the original backing is still valid. */
@@ -1790,6 +1779,8 @@ static ipc_memory_snapshot_t *capture_memory_snapshot(guest_t *g,
         s->state.file_maps = copy;
     }
     hl_file_mmap_unlock();
+    uint64_t started = hl_trace_on(HL_TRACE_FORK)
+        ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
     if (rc == 0 && use_shm) {
         s->memory_fd = shared ? fcntl(g->shm_fd, F_DUPFD_CLOEXEC, 0)
                               : snapshot_backing(g->shm_fd);
@@ -1797,6 +1788,11 @@ static ipc_memory_snapshot_t *capture_memory_snapshot(guest_t *g,
     }
     int saved = errno;
     pthread_mutex_unlock(&mmap_lock);
+    if (started)
+        hl_trace(HL_TRACE_FORK, "backing=%s regions=%d elapsed_us=%llu",
+                 shared ? "shared" : use_shm ? "snapshot" : "copy",
+                 s->state.nregions,
+                 (unsigned long long)((clock_gettime_nsec_np(CLOCK_MONOTONIC) - started) / 1000));
     if (rc < 0) {
         release_memory_snapshot(&s);
         errno = saved;

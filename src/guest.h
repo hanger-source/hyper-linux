@@ -34,6 +34,7 @@
  * historical; the VM's IPA width need only cover the primary buffer (≤40-bit). */
 #define ROSETTA_IPA_BASE     0x800000000000ULL   /* 128TB: rosetta link VA */
 #define ROSETTA_PATH         "/Library/Apple/usr/libexec/oah/RosettaLinux/rosetta"
+#define GUEST_TOP_RESERVE    0x200000000ULL  /* Final 8GB above the mmap arena */
 #define PT_POOL_SIZE         0x01000000ULL   /* 16MB page table pool */
 #define SHIM_BASE            0x00100000ULL   /* Shim code (2MB block, RX) */
 #define SHIM_DATA_BASE       0x00200000ULL   /* Shim stack/data (2MB block, RW) */
@@ -271,6 +272,13 @@ static inline uint64_t guest_ipa(const guest_t *g, uint64_t offset) {
  * ipa_bits: IPA width for HVF VM (0 = auto-detect).
  * Returns 0 on success, -1 on failure. */
 int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta);
+
+/* Create the same sparse RAM layout for a fresh guest and for exec.
+ * On success the caller owns the fd and the contiguous host mapping. */
+void *guest_create_backing(uint64_t size, int *fd);
+
+/* Discard complete host pages at a guest offset, translating to file offsets. */
+int guest_punch_backing(const guest_t *g, uint64_t offset, uint64_t length);
 
 /* Initialize guest from a memory backing fd. Ordinary fork receives an
  * independent file snapshot; vfork shares the parent's file until exec or exit.

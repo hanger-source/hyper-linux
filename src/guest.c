@@ -44,6 +44,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <unistd.h>
 
 /* ---------- Page table descriptor bits ---------- */
@@ -198,6 +199,63 @@ static hv_return_t guest_create_vm_ipa(uint32_t ipa) {
     return ret;
 }
 
+/* APFS can spend seconds cloning a fragmented sparse file with dirty pages
+ * a terabyte apart. Keep the interpreter and page tables at the front of
+ * the file, next to low guest RAM. Only the file offsets wrap. Both HVF
+ * and the syscall handlers still see one contiguous identity-mapped slab. */
+static void *map_backing(int fd, uint64_t size) {
+    if (size <= GUEST_TOP_RESERVE) {
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
+    uint64_t low = size - GUEST_TOP_RESERVE;
+    uint8_t *base = mmap(NULL, size, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (base == MAP_FAILED) return MAP_FAILED;
+    const int prot = PROT_READ | PROT_WRITE;
+    const int flags = MAP_SHARED | MAP_FIXED;
+    if (mmap(base, low, prot, flags, fd, GUEST_TOP_RESERVE) == MAP_FAILED ||
+        mmap(base + low, GUEST_TOP_RESERVE, prot, flags, fd, 0) == MAP_FAILED) {
+        int saved = errno;
+        munmap(base, size);
+        errno = saved;
+        return MAP_FAILED;
+    }
+    return base;
+}
+
+void *guest_create_backing(uint64_t size, int *fd) {
+    char path[] = "/tmp/hl-XXXXXX";
+    int backing = mkstemp(path);
+    if (backing < 0) return MAP_FAILED;
+    void *memory = MAP_FAILED;
+    if (unlink(path) == 0 && fcntl(backing, F_SETFD, FD_CLOEXEC) == 0 &&
+        ftruncate(backing, (off_t)size) == 0)
+        memory = map_backing(backing, size);
+    if (memory == MAP_FAILED) {
+        int saved = errno;
+        close(backing);
+        errno = saved;
+    } else {
+        *fd = backing;
+    }
+    return memory;
+}
+
+int guest_punch_backing(const guest_t *g, uint64_t offset, uint64_t length) {
+    /* A discard crossing the split is two disjoint ranges in the file. */
+    uint64_t pos = offset < g->mmap_limit ? offset + GUEST_TOP_RESERVE
+                                          : offset - g->mmap_limit;
+    while (length) {
+        uint64_t n = g->guest_size - pos;
+        if (n > length) n = length;
+        fpunchhole_t hole = { .fp_offset = (off_t)pos, .fp_length = (off_t)n };
+        if (fcntl(g->shm_fd, F_PUNCHHOLE, &hole) < 0) return -1;
+        length -= n;
+        pos = 0;
+    }
+    return 0;
+}
+
 int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta) {
     memset(g, 0, sizeof(*g));
     g->is_rosetta = is_rosetta;
@@ -233,57 +291,18 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta) {
      * For 64GB:  interp=60GB, mmap_limit=56GB
      * For 1TB:   interp=1020GB, mmap_limit=1016GB */
     g->interp_base = g->guest_size - 0x100000000ULL;
-    g->mmap_limit  = g->guest_size - 0x200000000ULL;
+    g->mmap_limit  = g->guest_size - GUEST_TOP_RESERVE;
 
-    /* Reserve primary address space via mmap(MAP_ANON). macOS demand-pages
-     * this: physical pages are allocated only on first touch, so reserving
-     * up to 1TB costs nothing until pages are actually used. Do NOT memset
-     * — that would touch all pages and defeat demand paging. */
-    g->host_base = mmap(NULL, size, PROT_READ | PROT_WRITE,
-                        MAP_ANON | MAP_PRIVATE, -1, 0);
+    /* Rosetta uses the IPC region copy path. A native guest without a
+     * usable backing file retains the same anonymous allocation path. */
+    g->host_base = is_rosetta ? MAP_FAILED : guest_create_backing(size, &g->shm_fd);
+    if (g->host_base == MAP_FAILED)
+        g->host_base = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                            MAP_ANON | MAP_PRIVATE, -1, 0);
     if (g->host_base == MAP_FAILED) {
         perror("guest: mmap");
         g->host_base = NULL;
         return -1;
-    }
-
-    /* Upgrade to file-backed shared memory for COW fork support.
-     * mkstemp + unlink + ftruncate + MAP_SHARED|MAP_FIXED replaces the
-     * anonymous mapping with file-backed memory at the same host address.
-     * At fork time, the parent stays on MAP_SHARED (HVF caches VA→PA, so
-     * remapping would cause stale reads) and sends the file fd to the child.
-     * Ordinary fork clones the file before handing it to the child.
-     *
-     * macOS rejects MAP_PRIVATE on shm_open objects (EINVAL), but regular
-     * file fds support MAP_SHARED, MAP_PRIVATE, and MAP_PRIVATE|MAP_FIXED
-     * correctly. The file is unlinked immediately — the fd keeps it alive.
-     * macOS demand-pages file mappings, so untouched pages cost nothing.
-     * If any step fails, we silently keep the MAP_ANON mapping and fall
-     * back to the IPC region-copy path on fork.
-     *
-     * Skip for rosetta mode: rosetta always uses the legacy IPC copy path
-     * (fork_ipc.c checks g->is_rosetta), so the file-backed upgrade is
-     * pointless and avoids a 1TB ftruncate. (Gate on the explicit flag, not
-     * vm_ipa vs max_ipa — since capping made vm_ipa==max_ipa for rosetta.) */
-    if (!is_rosetta) {
-        char tmppath[] = "/tmp/hl-XXXXXX";
-        int sfd = mkstemp(tmppath);
-        if (sfd >= 0) {
-            unlink(tmppath);  /* Unlink immediately; fd keeps file alive */
-            if (ftruncate(sfd, (off_t)size) == 0) {
-                void *p = mmap(g->host_base, size, PROT_READ | PROT_WRITE,
-                               MAP_SHARED | MAP_FIXED, sfd, 0);
-                if (p != MAP_FAILED) {
-                    g->shm_fd = sfd;
-                } else {
-                    /* MAP_FIXED failed; keep the original MAP_ANON mapping */
-                    close(sfd);
-                }
-            } else {
-                close(sfd);
-            }
-        }
-        /* If shm_fd is still -1, we're on MAP_ANON — fork uses IPC copy */
     }
 
     /* Create the Hypervisor VM at the negotiated IPA width (checked), then map
@@ -314,7 +333,7 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta) {
         g->guest_size = size;
         g->pt_pool_next = guest_page_table_pool_base(g);
         g->interp_base = size - 0x100000000ULL;
-        g->mmap_limit  = size - 0x200000000ULL;
+        g->mmap_limit  = size - GUEST_TOP_RESERVE;
         g->host_base = mmap(NULL, size, PROT_READ | PROT_WRITE,
                             MAP_ANON | MAP_PRIVATE, -1, 0);
         if (g->host_base == MAP_FAILED) {
@@ -360,12 +379,11 @@ int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
 
     /* Compute layout limits (same formula as guest_init) */
     g->interp_base = size - 0x100000000ULL;
-    g->mmap_limit  = size - 0x200000000ULL;
+    g->mmap_limit  = size - GUEST_TOP_RESERVE;
 
     /* Fork receives its own cloned file; vfork receives the parent's file.
      * Retain either fd so this process can itself fork or posix_spawn. */
-    g->host_base = mmap(NULL, size, PROT_READ | PROT_WRITE,
-                        MAP_SHARED, shm_fd, 0);
+    g->host_base = map_backing(shm_fd, size);
     if (g->host_base == MAP_FAILED) {
         perror("guest: mmap shm");
         g->host_base = NULL;

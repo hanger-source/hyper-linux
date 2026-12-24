@@ -1268,11 +1268,8 @@ static int64_t discard_private_ram(const guest_t *g, void *bytes, size_t size) {
     size_t mask = (size_t)getpagesize() - 1;
     size_t head = -offset & mask;
     size_t tail = (offset + size) & mask;
-    fpunchhole_t hole = {
-        .fp_offset = (off_t)(offset + head),
-        .fp_length = (off_t)(size - head - tail),
-    };
-    if (fcntl(g->shm_fd, F_PUNCHHOLE, &hole) < 0) return linux_errno();
+    if (guest_punch_backing(g, offset + head, size - head - tail) < 0)
+        return linux_errno();
     if (head) memset(bytes, 0, head);
     if (tail) memset((uint8_t *)bytes + size - tail, 0, tail);
     return 0;

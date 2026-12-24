@@ -23,7 +23,7 @@
        test-full \
        test-matrix test-matrix-hl-aarch64 test-matrix-hl-x64 \
        test-matrix-lima-aarch64 test-matrix-lima-x64 \
-       test-host-units test-page-table-pool test-release-plumbing test-matrix-policy \
+       test-host-units test-page-table-pool test-fork-backing test-release-plumbing test-matrix-policy \
        lint analyze format shellcheck lint-actions \
        site site-serve release-interactive help
 
@@ -370,7 +370,7 @@ test-all: $(BUILD_DIR)/hl $(TEST_DEPS)
 	[ "$$fail" -eq 0 ]
 
 ## Host-side unit tests plus operator diagnostics using the guest helper bundle
-test-host-units: $(BUILD_DIR)/hl $(TEST_DEPS) test-page-table-pool | $(BUILD_DIR)
+test-host-units: $(BUILD_DIR)/hl $(TEST_DEPS) test-page-table-pool test-fork-backing | $(BUILD_DIR)
 	@printf "$(BLUE)▸ Host unit tests$(RESET)\n"
 	clang $(CFLAGS) -I$(SRC_DIR) -o $(BUILD_DIR)/test-vfs-unit \
 		test/host/test-vfs-unit.c test/host/stubs.c \
@@ -432,6 +432,14 @@ test-host-units: $(BUILD_DIR)/hl $(TEST_DEPS) test-page-table-pool | $(BUILD_DIR
 	fi
 	@# Operator-facing output: path redaction and the SIGUSR1 stats dump.
 	@HL=$(BUILD_DIR)/hl GUEST_BIN_DIR=$(TEST_DIR) bash test/test-diagnostics.sh
+
+## Check ordinary fork snapshots and sparse discards across the RAM file boundary
+test-fork-backing: | $(BUILD_DIR)
+	clang $(CFLAGS) -ffunction-sections -Wl,-dead_strip -I$(SRC_DIR) \
+		-o $(BUILD_DIR)/test-fork-backing \
+		test/host/test-fork-backing.c $(SRC_DIR)/guest.c \
+		-framework Hypervisor -lpthread
+	$(BUILD_DIR)/test-fork-backing
 
 ## Run host-side page-table-pool capacity regression
 test-page-table-pool: | $(BUILD_DIR)
