@@ -91,6 +91,8 @@ static inline void fd_bitmap_set_free(int fd) {
 }
 
 static inline void fd_bitmap_set_used(int fd) {
+    /* A replacement can reuse both the guest fd and the host fd number. */
+    fd_table[fd].generation++;
     fd_free_bitmap[fd / 64] &= ~(1ULL << (fd % 64));
 }
 

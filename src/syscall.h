@@ -610,6 +610,7 @@ typedef struct {
     int   type;        /* FD_CLOSED, FD_STDIO, FD_REGULAR, FD_DIR, ... */
     int   host_fd;     /* Underlying macOS file descriptor / poll alias */
     int   linux_flags; /* Linux flags: CLOEXEC on descriptor; status bits */
+    uint32_t generation; /* Slot incarnation, advanced under fd_lock on allocation. */
     void *dir;         /* DIR* for FD_DIR / epoll instance (legacy) */
     struct hl_open_file  *of;   /* Shared open-file description (may be NULL) */
     struct hl_descriptor *desc; /* Per-descriptor object (may be NULL) */

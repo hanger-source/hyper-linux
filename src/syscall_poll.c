@@ -1,4 +1,4 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* syscall_poll.c — Poll/select/epoll syscall handlers for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -664,6 +664,8 @@ typedef struct {
 typedef struct {
     uint32_t events;        /* Registered EPOLL* events mask */
     uint64_t data;          /* User data to return in epoll_wait */
+    uint32_t generation;    /* Watched descriptor, independent of fd number reuse. */
+    uint32_t serial;        /* Changes on every successful ADD or MOD. */
     int      active;        /* 1 if registered in this instance */
     int      oneshot_armed; /* 1 if EPOLLONESHOT and event already fired,
                              * waiting for EPOLL_CTL_MOD re-arm.
@@ -678,15 +680,23 @@ typedef struct {
     epoll_reg_t regs[FD_TABLE_SIZE];
 } epoll_instance_t;
 
+/* fd_lock protects the guest fd table and the matching registrations.
+ * A closed fd may still have an entry here, but it must never refer to
+ * a later occupant of that number (including across fork). */
+static int epoll_current(const epoll_reg_t *reg, int fd) {
+    return reg->active && fd_table[fd].type != FD_CLOSED &&
+           reg->generation == fd_table[fd].generation;
+}
+
 static int64_t epoll_add_filters(int kq_fd, int guest_fd, int host_fd,
-                                 uint32_t events) {
+                                 uint32_t events, uint32_t serial) {
     struct kevent changes[2];
     int nchanges = 0;
     uint16_t kflags = EV_ADD;
     if (events & LINUX_EPOLLET) kflags |= EV_CLEAR;
     if (events & LINUX_EPOLLONESHOT) kflags |= EV_ONESHOT;
 
-    void *udata = (void *)(uintptr_t)guest_fd;
+    void *udata = (void *)(((uintptr_t)serial << 32) | (uint32_t)guest_fd);
     if (events & (LINUX_EPOLLIN | LINUX_EPOLLRDHUP)) {
         EV_SET(&changes[nchanges], host_fd, EVFILT_READ,
                kflags, 0, 0, udata);
@@ -725,8 +735,8 @@ int64_t sys_epoll_create1(int flags) {
     return gfd;
 }
 
-int64_t sys_epoll_ctl(guest_t *g, int epfd, int op, int fd,
-                       uint64_t event_gva) {
+static int64_t epoll_ctl_locked(int epfd, int op, int fd, linux_epoll_event_t ev,
+                                int *reused) {
     /* Linux returns EINVAL when trying to add an epoll fd to itself */
     if (fd == epfd) return -LINUX_EINVAL;
 
@@ -741,6 +751,11 @@ int64_t sys_epoll_ctl(guest_t *g, int epfd, int op, int fd,
     if (host_fd < 0) return -LINUX_EBADF;
 
     epoll_reg_t *reg = &inst->regs[fd];
+    if (!epoll_current(reg, fd)) {
+        *reused = reg->active;
+        reg->active = 0;
+        reg->oneshot_armed = 0;
+    }
 
     if (op == LINUX_EPOLL_CTL_DEL) {
         /* Linux returns ENOENT when removing an unregistered fd */
@@ -776,15 +791,10 @@ int64_t sys_epoll_ctl(guest_t *g, int epfd, int op, int fd,
     if (op == LINUX_EPOLL_CTL_MOD && !reg->active && !reg->oneshot_armed)
         return -LINUX_ENOENT;
 
-    /* ADD or MOD: read the epoll_event from guest */
-    linux_epoll_event_t ev;
-    if (guest_read(g, event_gva, &ev, sizeof(ev)) < 0)
-        return -LINUX_EFAULT;
-
     /* For MOD, remove old registrations first if they exist in kqueue.
      * EPOLLRDHUP alone registers EVFILT_READ (see ADD path), so check
      * both EPOLLIN and EPOLLRDHUP — same logic as CTL_DEL.
-     * Skip deletion if oneshot_armed (kqueue already removed it). */
+     * Skip deletion if oneshot_armed (both filters are gone). */
     if (op == LINUX_EPOLL_CTL_MOD && reg->active && !reg->oneshot_armed) {
         struct kevent del[2];
         int ndel = 0;
@@ -799,29 +809,54 @@ int64_t sys_epoll_ctl(guest_t *g, int epfd, int op, int fd,
         kevent(kq_fd, del, ndel, NULL, 0, NULL);
     }
 
-    int64_t add_result = epoll_add_filters(kq_fd, fd, host_fd, ev.events);
+    int64_t add_result = epoll_add_filters(kq_fd, fd, host_fd, ev.events,
+                                           reg->serial + 1);
     if (add_result < 0) return add_result;
 
     /* Store registration data in per-instance table.
      * Clear oneshot_armed when MOD successfully re-arms. */
     reg->events = ev.events;
     reg->data = ev.data;
+    reg->generation = fd_table[fd].generation;
+    reg->serial++;
     reg->active = 1;
     reg->oneshot_armed = 0;
+    return 0;
+}
+
+int64_t sys_epoll_ctl(guest_t *g, int epfd, int op, int fd,
+                       uint64_t event_gva) {
+    linux_epoll_event_t ev = {0};
+    if (op != LINUX_EPOLL_CTL_DEL) {
+        if (op != LINUX_EPOLL_CTL_ADD && op != LINUX_EPOLL_CTL_MOD)
+            return -LINUX_EINVAL;
+        if (guest_read(g, event_gva, &ev, sizeof(ev)) < 0)
+            return -LINUX_EFAULT;
+    }
+    /* Publish the filter and its data together. A blocked waiter can
+     * receive a ready edge before the registering kevent() returns. */
+    int reused = 0;
+    pthread_mutex_lock(&fd_lock);
+    int64_t result = epoll_ctl_locked(epfd, op, fd, ev, &reused);
+    int kind = result == 0 ? fd_table[fd].type : FD_CLOSED;
+    pthread_mutex_unlock(&fd_lock);
+    if (result < 0 || op == LINUX_EPOLL_CTL_DEL) return result;
+    if (reused)
+        hl_trace(HL_TRACE_ABI, "epoll reused slot kind=%d", kind);
 
     hl_trace(HL_TRACE_FD, "epoll_ctl epfd=%d gfd=%d kind=%d op=%d events=0x%x",
-             epfd, fd, fd_table[fd].type, op, ev.events);
+             epfd, fd, kind, op, ev.events);
     if (hl_trace_on(HL_TRACE_NET)) {
         char operation[80];
         snprintf(operation, sizeof(operation),
                  "epoll_ctl epfd=%d gfd=%d op=%d events=0x%x",
                  epfd, fd, op, ev.events);
-        hl_trace_socket_io(host_fd, operation, 0);
+        hl_trace_socket_io(fd_to_host(fd), operation, 0);
     }
     return 0;
 }
 
-int hl_epoll_fork_export(int epfd, hl_epoll_fork_reg_t *out, int max_regs) {
+static int epoll_export_locked(int epfd, hl_epoll_fork_reg_t *out, int max_regs) {
     if (epfd < 0 || epfd >= FD_TABLE_SIZE || max_regs < 0)
         return -1;
     if (fd_table[epfd].type != FD_EPOLL || !fd_table[epfd].dir)
@@ -831,7 +866,7 @@ int hl_epoll_fork_export(int epfd, hl_epoll_fork_reg_t *out, int max_regs) {
     int count = 0;
     for (int fd = 0; fd < FD_TABLE_SIZE; fd++) {
         epoll_reg_t *reg = &inst->regs[fd];
-        if (!reg->active) continue;
+        if (!epoll_current(reg, fd)) continue;
         if (count >= max_regs || !out) return -1;
         out[count++] = (hl_epoll_fork_reg_t){
             .guest_fd = fd,
@@ -840,6 +875,13 @@ int hl_epoll_fork_export(int epfd, hl_epoll_fork_reg_t *out, int max_regs) {
             .oneshot_fired = (uint32_t)reg->oneshot_armed,
         };
     }
+    return count;
+}
+
+int hl_epoll_fork_export(int epfd, hl_epoll_fork_reg_t *out, int max_regs) {
+    pthread_mutex_lock(&fd_lock);
+    int count = epoll_export_locked(epfd, out, max_regs);
+    pthread_mutex_unlock(&fd_lock);
     return count;
 }
 
@@ -879,13 +921,15 @@ int hl_epoll_fork_import(int epfd, const hl_epoll_fork_reg_t *regs,
         if (reg->active) return -1;
         reg->events = regs[i].events;
         reg->data = regs[i].data;
+        reg->generation = fd_table[fd].generation;
+        reg->serial = 1;
         reg->active = 1;
         reg->oneshot_armed = regs[i].oneshot_fired != 0;
 
         /* EV_ONESHOT removes the host filter after delivery.  Preserve that
          * fired-but-still-registered state and let EPOLL_CTL_MOD re-arm it. */
         if (!reg->oneshot_armed &&
-            epoll_add_filters(kq, fd, host_fd, reg->events) < 0)
+            epoll_add_filters(kq, fd, host_fd, reg->events, reg->serial) < 0)
             return -1;
     }
     return 0;
@@ -894,13 +938,13 @@ int hl_epoll_fork_import(int epfd, const hl_epoll_fork_reg_t *regs,
 int64_t sys_epoll_pwait(guest_t *g, int epfd, uint64_t events_gva,
                          int maxevents, int timeout_ms,
                          uint64_t sigmask_gva) {
+    pthread_mutex_lock(&fd_lock);
     int kq_fd = fd_to_host(epfd);
+    int valid = kq_fd >= 0 && fd_table[epfd].type == FD_EPOLL && fd_table[epfd].dir;
+    uint32_t generation = valid ? fd_table[epfd].generation : 0;
+    pthread_mutex_unlock(&fd_lock);
     if (kq_fd < 0) return -LINUX_EBADF;
-    if (fd_table[epfd].type != FD_EPOLL) return -LINUX_EINVAL;
-    if (maxevents <= 0) return -LINUX_EINVAL;
-
-    epoll_instance_t *inst = (epoll_instance_t *)fd_table[epfd].dir;
-    if (!inst) return -LINUX_EINVAL;
+    if (!valid || maxevents <= 0) return -LINUX_EINVAL;
 
     /* Atomically install signal mask for the duration of the wait */
     uint64_t saved_mask = 0;
@@ -933,14 +977,10 @@ int64_t sys_epoll_pwait(guest_t *g, int epfd, uint64_t events_gva,
         added_wakeup = 1;
     }
 
-    /* Collect kqueue events. For indefinite waits, use a short timeout
-     * and loop so exit_group can interrupt. Cap maxevents before multiply
-     * to avoid signed integer overflow when maxevents is very large. */
-    if (maxevents > 128) maxevents = 128;
-    int cap = maxevents * 2; /* Each epoll fd can produce 2 kevents */
-    if (cap > 256) cap = 256;
-    /* Reserve one slot for the wakeup pipe event */
-    if (added_wakeup && cap < 256) cap++;
+    /* Each kevent may belong to a distinct fd. EV_CLEAR and EV_ONESHOT
+     * consume readiness at dequeue time, so even one speculative extra
+     * slot for the wake pipe can lose an unrelated fd's only wakeup. */
+    int cap = maxevents < 256 ? maxevents : 256;
     struct kevent kevents[256];
 
     struct timespec poll_ts = { .tv_sec = 0, .tv_nsec = 200000000L }; /* 200ms */
@@ -950,13 +990,16 @@ int64_t sys_epoll_pwait(guest_t *g, int epfd, uint64_t events_gva,
      * few bytes: threads parked here simply missed the wake. */
     uint64_t irq_epoch = futex_interrupt_epoch();
     int pure_wake = 0;   /* see the note in sys_ppoll */
+    int interrupted;
     if (added_wakeup) atomic_fetch_add(&poll_waiters, 1);
     do {
         nready = kevent(kq_fd, NULL, 0, kevents, cap,
                         has_timeout ? &ts : &poll_ts);
 
-        if (atomic_load(&exit_group_requested) ||
-            futex_interrupt_epoch() != irq_epoch) {
+        /* Give real events priority over simultaneous interrupt requests. */
+        interrupted = atomic_load(&exit_group_requested) ||
+                      futex_interrupt_epoch() != irq_epoch;
+        if (!nready && interrupted) {
             nready = -1;
             errno = EINTR;
             break;
@@ -966,7 +1009,7 @@ int64_t sys_epoll_pwait(guest_t *g, int epfd, uint64_t events_gva,
          * one byte — and only if it actually fired. The old code drained
          * unconditionally on every return, stealing wakes meant for other
          * threads on the shared pipe. */
-        if (added_wakeup && nready > 0) {
+        if (nready > 0) {
             int woke = 0;
             for (int i = 0; i < nready; i++) {
                 if ((uintptr_t)kevents[i].udata == (uintptr_t)-1) {
@@ -1011,68 +1054,75 @@ int64_t sys_epoll_pwait(guest_t *g, int epfd, uint64_t events_gva,
     linux_epoll_event_t out[256];
     int out_gfds[256];  /* Parallel array tracking which guest FD each entry is for */
     int nout = 0;
+    int consumable = 0;
 
-    for (int i = 0; i < nready && nout < maxevents; i++) {
-        int gfd = (int)(uintptr_t)kevents[i].udata;
-        if (gfd < 0 || gfd >= FD_TABLE_SIZE || !inst->regs[gfd].active)
-            continue;
-
+    if (!nready) return 0;
+    pthread_mutex_lock(&fd_lock);
+    if (fd_table[epfd].generation != generation ||
+        fd_table[epfd].type != FD_EPOLL || !fd_table[epfd].dir) {
+        pthread_mutex_unlock(&fd_lock);
+        return -LINUX_EBADF;
+    }
+    epoll_instance_t *inst = fd_table[epfd].dir;
+    for (int i = 0; i < nready; i++) {
+        uintptr_t tag = (uintptr_t)kevents[i].udata;
+        int gfd = (int)(uint32_t)tag;
+        if (gfd < 0 || gfd >= FD_TABLE_SIZE) continue;
         epoll_reg_t *reg = &inst->regs[gfd];
+        if (!epoll_current(reg, gfd) || reg->serial != (tag >> 32) ||
+            reg->oneshot_armed) continue;
 
-        /* Check if we already have an entry for this guest fd */
-        int merged = 0;
-        for (int j = 0; j < nout; j++) {
-            if (out_gfds[j] == gfd) {
-                /* Same fd — merge events */
-                if (kevents[i].filter == EVFILT_READ)
-                    out[j].events |= LINUX_EPOLLIN;
-                if (kevents[i].filter == EVFILT_WRITE)
-                    out[j].events |= LINUX_EPOLLOUT;
-                if (kevents[i].flags & EV_EOF) {
-                    out[j].events |= LINUX_EPOLLHUP;
-                    if (kevents[i].filter == EVFILT_READ &&
-                        (reg->events & LINUX_EPOLLRDHUP))
-                        out[j].events |= LINUX_EPOLLRDHUP;
-                }
-                if (kevents[i].flags & EV_ERROR)
-                    out[j].events |= LINUX_EPOLLERR;
-                merged = 1;
-                break;
-            }
-        }
-
-        if (!merged) {
-            out_gfds[nout] = gfd;
-            out[nout].events = 0;
-            out[nout]._pad = 0;
-            out[nout].data = reg->data;
-            if (kevents[i].filter == EVFILT_READ)
-                out[nout].events |= LINUX_EPOLLIN;
-            if (kevents[i].filter == EVFILT_WRITE)
-                out[nout].events |= LINUX_EPOLLOUT;
-            if (kevents[i].flags & EV_EOF) {
-                out[nout].events |= LINUX_EPOLLHUP;
-                if (kevents[i].filter == EVFILT_READ &&
-                    (reg->events & LINUX_EPOLLRDHUP))
-                    out[nout].events |= LINUX_EPOLLRDHUP;
-            }
-            if (kevents[i].flags & EV_ERROR)
-                out[nout].events |= LINUX_EPOLLERR;
+        int j = 0;
+        while (j < nout && out_gfds[j] != gfd) j++;
+        if (j == nout) {
+            out_gfds[j] = gfd;
+            out[j] = (linux_epoll_event_t){ .data = reg->data };
             nout++;
+            if (reg->events & (LINUX_EPOLLET | LINUX_EPOLLONESHOT))
+                consumable++;
         }
+        if (kevents[i].filter == EVFILT_READ) out[j].events |= LINUX_EPOLLIN;
+        if (kevents[i].filter == EVFILT_WRITE) out[j].events |= LINUX_EPOLLOUT;
+        if (kevents[i].flags & EV_EOF) {
+            out[j].events |= LINUX_EPOLLHUP;
+            if (kevents[i].filter == EVFILT_READ && (reg->events & LINUX_EPOLLRDHUP))
+                out[j].events |= LINUX_EPOLLRDHUP;
+        }
+        if (kevents[i].flags & EV_ERROR) out[j].events |= LINUX_EPOLLERR;
     }
 
-    /* Mark EPOLLONESHOT FDs as armed (fired but waiting for MOD re-arm).
-     * kqueue already removed the event (EV_ONESHOT), so we mark the
-     * registration as oneshot_armed to allow MOD but prevent further
-     * event reporting until re-armed. */
+    /* EV_ONESHOT applies to one filter, EPOLLONESHOT to the whole fd.
+     * At a batch boundary, include an already-ready partner direction
+     * before disarming the registration until the next MOD. */
     for (int i = 0; i < nout; i++) {
         int gfd = out_gfds[i];
-        if (gfd >= 0 && gfd < FD_TABLE_SIZE && inst->regs[gfd].active) {
-            if (inst->regs[gfd].events & LINUX_EPOLLONESHOT)
-                inst->regs[gfd].oneshot_armed = 1;
+        epoll_reg_t *reg = &inst->regs[gfd];
+        if (!(reg->events & LINUX_EPOLLONESHOT)) continue;
+        reg->oneshot_armed = 1;
+        if (!(reg->events & LINUX_EPOLLOUT) ||
+            !(reg->events & (LINUX_EPOLLIN | LINUX_EPOLLRDHUP))) continue;
+        if ((out[i].events & LINUX_EPOLLIN) && (out[i].events & LINUX_EPOLLOUT))
+            continue;
+        int missing_read = !(out[i].events & LINUX_EPOLLIN);
+        int host_fd = fd_table[gfd].host_fd;
+        struct kevent partner;
+        EV_SET(&partner, host_fd, missing_read ? EVFILT_READ : EVFILT_WRITE,
+               EV_DELETE, 0, 0, NULL);
+        kevent(kq_fd, &partner, 1, NULL, 0, NULL);
+        struct pollfd p = { .fd = host_fd, .events = missing_read ? POLLIN : POLLOUT };
+        if (poll(&p, 1, 0) > 0) {
+            if ((p.revents & POLLIN) && (reg->events & LINUX_EPOLLIN))
+                out[i].events |= LINUX_EPOLLIN;
+            if (p.revents & POLLOUT) out[i].events |= LINUX_EPOLLOUT;
+            if (p.revents & POLLERR) out[i].events |= LINUX_EPOLLERR;
+            if (p.revents & POLLHUP) out[i].events |= LINUX_EPOLLHUP;
         }
     }
+    pthread_mutex_unlock(&fd_lock);
+    if (!nout) return -LINUX_EINTR;
+    if (consumable && (interrupted || nout == cap))
+        hl_trace(HL_TRACE_ABI, "epoll delivery count=%d cap=%d interrupted=%d",
+                 consumable, cap, interrupted);
 
     /* Write results to guest */
     if (nout > 0) {
