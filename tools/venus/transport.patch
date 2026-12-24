@@ -69,6 +69,18 @@
        if (res_fd >= 0)
           close(res_fd);
        close(blob.u.fd);
+@@ -434,6 +409,11 @@
+    ctx->wait_ring.id = ring->id;
+    ctx->wait_ring.seqno = ring_seqno;
+    while (ok && !vkr_seqno_ge(vkr_ring_load_head(ring), ring_seqno)) {
++      /* vtest processes both waits and notifications on the same thread.
++       * A submitted command may still be on an idle ring when its wakeup
++       * is coalesced or queued behind this wait. Signal before blocking.
++       * Only the consumer advancing the head can satisfy the wait. */
++      vkr_ring_notify(ring);
+       ok = cnd_wait(&ctx->wait_ring.cond, &ctx->wait_ring.mutex) == thrd_success;
+    }
+    ctx->wait_ring.id = 0;
 --- a/src/venus/vkr_renderer.c
 +++ b/src/venus/vkr_renderer.c
 @@ -192,13 +192,8 @@
