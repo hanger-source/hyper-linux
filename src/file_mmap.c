@@ -25,21 +25,24 @@ static uint64_t host_align(uint64_t size) {
     return (size + vm_page_size - 1) & ~((uint64_t)vm_page_size - 1);
 }
 
-/* The lower 2GB of the reserved band is unused primary IPA. SysV SHM uses
- * it only as virtual addresses, and steals IPA from the upper band. */
-static uint64_t find_ipa(const guest_t *g, uint64_t size) {
-    uint64_t end = g->mmap_limit + 0x80000000ULL;
-    for (uint64_t ipa = g->mmap_limit; ipa <= end && size <= end - ipa; ) {
-        uint64_t next = ipa;
-        for (const hl_file_map_t *m = g->file_maps; m; m = m->next) {
-            if (ipa < m->record.ipa + m->record.map_size &&
-                m->record.ipa < ipa + size)
-                next = m->record.ipa + m->record.map_size;
-        }
-        if (next == ipa) return ipa;
-        ipa = host_align(next);
+/* Keep live views in IPA order, including views restored by fork. A
+ * first-fit search then visits each view at most once, even for a large
+ * batch of equal-sized compositor tiles. */
+static uint64_t find_ipa(const guest_t *g, uint64_t ipa, uint64_t size) {
+    for (const hl_file_map_t *m = g->file_maps; m; m = m->next) {
+        if (m->record.ipa + m->record.map_size <= ipa) continue;
+        if (ipa + size <= m->record.ipa) return ipa;
+        ipa = m->record.ipa + m->record.map_size;
     }
-    return 0;
+    return size <= g->mmap_limit + HL_FILE_MAP_BYTES - ipa ? ipa : 0;
+}
+
+static void insert_map(guest_t *g, hl_file_map_t *m) {
+    hl_file_map_t **link = &g->file_maps;
+    while (*link && (*link)->record.ipa < m->record.ipa)
+        link = &(*link)->next;
+    m->next = *link;
+    *link = m;
 }
 
 static void release_map(guest_t *g, hl_file_map_t *m) {
@@ -90,21 +93,23 @@ static int map_host(guest_t *g, hl_file_map_t *m) {
     return 0;
 }
 
-static int import_locked(guest_t *g, const hl_file_map_record_t *r,
-                          int fd, const unsigned char *live) {
-    uint64_t band_end = g->mmap_limit + 0x80000000ULL;
+static hl_file_map_t *create_map(guest_t *g, const hl_file_map_record_t *r,
+                                 int fd, const unsigned char *live) {
+    uint64_t band_end = g->mmap_limit + HL_FILE_MAP_BYTES;
     if (!r->length || ((r->va | r->length | r->offset) & 4095) ||
         r->va >= g->mmap_limit || r->length > g->mmap_limit - r->va ||
         r->offset > INT64_MAX || r->length > INT64_MAX - r->offset ||
         r->ipa < g->mmap_limit || r->ipa >= band_end ||
         r->map_size > band_end - r->ipa ||
         (r->ipa & (vm_page_size - 1)) ||
-        r->map_size != host_align(r->length + r->offset % vm_page_size)) {
+        r->map_size != host_align(r->length + r->offset % vm_page_size) ||
+        /* Fork must restore the exact IPA without displacing another view. */
+        (live && find_ipa(g, r->ipa, r->map_size) != r->ipa)) {
         close(fd);
-        return -1;
+        return NULL;
     }
     hl_file_map_t *m = calloc(1, sizeof(*m));
-    if (!m) { close(fd); return -1; }
+    if (!m) { close(fd); return NULL; }
     m->record = *r;
     m->fd = fd;
     m->live = malloc(r->length / 4096);
@@ -112,12 +117,11 @@ static int import_locked(guest_t *g, const hl_file_map_record_t *r,
         close(fd);
         free(m->live);
         free(m);
-        return -1;
+        return NULL;
     }
-    memcpy(m->live, live, r->length / 4096);
-    m->next = g->file_maps;
-    g->file_maps = m;
-    return 0;
+    if (live) memcpy(m->live, live, r->length / 4096);
+    else memset(m->live, 1, r->length / 4096);
+    return m;
 }
 
 static int munmap_locked(guest_t *g, uint64_t start, uint64_t end) {
@@ -135,6 +139,10 @@ static int munmap_locked(guest_t *g, uint64_t start, uint64_t end) {
         uint64_t lo = start > m->record.va ? start : m->record.va;
         uint64_t hi = end < m->record.va + m->record.length ?
                       end : m->record.va + m->record.length;
+        if (lo >= hi) {
+            link = &m->next;
+            continue;
+        }
         for (uint64_t va = lo; va < hi; va += 4096) {
             size_t page = (va - m->record.va) / 4096;
             if (!m->live[page]) continue;
@@ -276,12 +284,20 @@ void hl_file_mmap_prepare_fd(int fd) {
 
 static int64_t mmap_locked(guest_t *g, uint64_t va, uint64_t length,
                            int prot, int fd, uint64_t offset, int anonymous) {
-    int count = 0;
-    for (hl_file_map_t *m = g->file_maps; m; m = m->next) count++;
-    if (count >= HL_FILE_MAP_MAX) return -LINUX_ENOMEM;
     if (va + length > g->mmap_limit || va + length < va ||
         offset > INT64_MAX || length > INT64_MAX - offset)
         return -LINUX_ENOMEM;
+    /* Reserve room for the new VMA before replacing any live pages.
+     * A fixed overlay can split a VMA or remove existing ones. */
+    if (g->nregions >= GUEST_MAX_REGIONS - 1) {
+        int needed = g->nregions + 1;
+        for (int i = 0; i < g->nregions; i++) {
+            const guest_region_t *v = &g->regions[i];
+            if (v->start >= va && v->end <= va + length) needed--;
+            if (v->start < va && v->end > va + length) needed++;
+        }
+        if (needed > GUEST_MAX_REGIONS) return -LINUX_ENOMEM;
+    }
     hl_file_map_record_t r = {
         .va = va, .length = length, .offset = offset,
         .map_size = host_align(length + offset % vm_page_size),
@@ -347,22 +363,11 @@ static int64_t mmap_locked(guest_t *g, uint64_t va, uint64_t length,
         return -LINUX_EACCES;
     }
     if (prot & LINUX_PROT_EXEC) { close(copy); return -LINUX_EOPNOTSUPP; }
-    r.ipa = find_ipa(g, r.map_size);
+    r.ipa = find_ipa(g, g->mmap_limit, r.map_size);
     if (!r.ipa) { close(copy); return -LINUX_ENOMEM; }
-    unsigned char *live = malloc(length / 4096);
-    if (!live) { close(copy); return -LINUX_ENOMEM; }
-    memset(live, 1, length / 4096);
-    if (import_locked(g, &r, copy, live) < 0) {
-        free(live);
-        return -LINUX_ENOMEM;
-    }
-    free(live);
-    /* Remove overlapping old views, but not the uncommitted new one. */
-    hl_file_map_t *fresh = g->file_maps;
-    g->file_maps = fresh->next;
+    hl_file_map_t *fresh = create_map(g, &r, copy, NULL);
+    if (!fresh) return -LINUX_ENOMEM;
     int rc = munmap_locked(g, va, va + length);
-    fresh->next = g->file_maps;
-    g->file_maps = fresh;
     if (rc < 0) goto fail;
     int perms = prot == 0 ? 0 : MEM_PERM_R |
                 ((prot & LINUX_PROT_WRITE) ? MEM_PERM_W : 0);
@@ -375,13 +380,13 @@ static int64_t mmap_locked(guest_t *g, uint64_t va, uint64_t length,
     guest_region_add(g, va, va + length, prot,
                      LINUX_MAP_SHARED | (anonymous ? LINUX_MAP_ANONYMOUS : 0),
                      offset, NULL);
+    insert_map(g, fresh);
     hl_trace(HL_TRACE_PROC,
              "mmap shared va=0x%llx len=0x%llx off=0x%llx writable=%d",
              (unsigned long long)va, (unsigned long long)length,
              (unsigned long long)offset, r.writable);
     return (int64_t)va;
 fail:
-    g->file_maps = fresh->next;
     release_map(g, fresh);
     return rc;
 }
@@ -432,7 +437,8 @@ int64_t hl_file_msync(guest_t *g, uint64_t start, uint64_t length, int flags) {
 int hl_file_mmap_import(guest_t *g, const hl_file_map_record_t *record,
                         int fd, const unsigned char *live) {
     hl_file_mmap_lock();
-    int rc = import_locked(g, record, fd, live);
+    hl_file_map_t *m = create_map(g, record, fd, live);
+    if (m) insert_map(g, m);
     hl_file_mmap_unlock();
-    return rc;
+    return m ? 0 : -1;
 }

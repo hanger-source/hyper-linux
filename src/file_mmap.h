@@ -5,7 +5,8 @@
 #include "guest.h"
 #include <stdint.h>
 
-#define HL_FILE_MAP_MAX 256
+/* Stage-2 IPA space reserved for MAP_SHARED views below the SysV band. */
+#define HL_FILE_MAP_BYTES 0x80000000ULL
 typedef struct {
     uint64_t va, length, offset, ipa, map_size;
     int writable;

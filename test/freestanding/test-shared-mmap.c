@@ -1,4 +1,4 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* Exercise real shared backing across aliases, fork, exec and 4KB holes. */
 typedef long i64;
 static volatile int private_marker = 7;
@@ -39,12 +39,50 @@ void vfork_child(void) {
     __builtin_unreachable();
 }
 
+/* Each tile has a distinct backing. A lost or reordered descriptor in
+ * any fork batch changes the child's pixels. */
+static void check_tiles(void) {
+    enum { count = 320, size = 256 * 1024 };
+    i64 views[count];
+    i64 spare = -1;
+    for (int i = 0; i < count; i++) {
+        i64 fd = call(279, PTR("tile"), 0, 0, 0, 0, 0);
+        CHECK(fd >= 0 && call(46, fd, size, 0, 0, 0, 0) == 0,
+              "tile backing failed");
+        views[i] = call(222, 0, size, 3, 1, fd, 0);
+        CHECK(views[i] > 0, "could not map compositor tiles");
+        *(volatile int *)views[i] = i + 1;
+        if (i == 1) spare = fd;
+        else call(57, fd, 0, 0, 0, 0, 0);
+    }
+    CHECK(call(215, views[1], size, 0, 0, 0, 0) == 0, "tile unmap failed");
+    i64 child = call(220, 17, 0, 0, 0, 0, 0);
+    CHECK(child >= 0, "tile fork failed");
+    if (child == 0) {
+        views[1] = call(222, 0, size, 3, 1, spare, 0);
+        CHECK(views[1] > 0, "tile remap failed");
+        for (int i = 0; i < count; i++)
+            CHECK(*(volatile int *)views[i] == i + 1, "fork lost a tile");
+        *(volatile int *)views[count - 1] = 71;
+        call(94, 0, 0, 0, 0, 0, 0);
+        __builtin_unreachable();
+    }
+    int status = 0;
+    CHECK(call(260, child, PTR(&status), 0, 0, 0, 0) == child && status == 0 &&
+          *(volatile int *)views[count - 1] == 71, "child lost tile sharing");
+    call(57, spare, 0, 0, 0, 0, 0);
+    for (int i = 0; i < count; i++)
+        if (i != 1)
+            CHECK(call(215, views[i], size, 0, 0, 0, 0) == 0, "tile cleanup failed");
+}
+
 void test_main(i64 *sp) {
     if (sp[0] > 1) {
         CHECK(private_marker == 7, "exec kept old private memory");
         call(94, 0, 0, 0, 0, 0, 0);
         __builtin_unreachable();
     }
+    check_tiles();
     i64 fd = call(279, PTR("shared-test"), 0, 0, 0, 0, 0);
     CHECK(fd >= 0, "memfd failed");
     CHECK(call(46, fd, 32768, 0, 0, 0, 0) == 0, "truncate failed");

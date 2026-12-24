@@ -1,4 +1,4 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* fork_ipc.c — Fork/clone IPC for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -48,13 +48,14 @@
 #include <dirent.h>             /* fdopendir, for DIR* reconstruction in child */
 #include <sys/wait.h>
 #include <mach-o/dyld.h>
+#include <mach/vm_page_size.h>
 
 /* ---------- IPC Protocol for fork ---------- */
 
 /* Magic values for IPC frame delimiters */
 #define IPC_MAGIC_HEADER  0x484C464BU  /* "HLFK" */
 #define IPC_MAGIC_SENTINEL 0x484C4F4BU /* "HLOK" */
-#define IPC_VERSION       17           /* v17: bounded SCM_RIGHTS batches */
+#define IPC_VERSION       18           /* v18: receiver-ready rights batches, including file maps */
 #define IPC_FD_HAS_OBJECT 1            /* ipc_fd_entry_t.pad: synthetic open-file follows */
 #define IPC_FD_RECREATE_EPOLL 2        /* ipc_fd_entry_t.pad: epoll state follows */
 #define IPC_FD_MMAP_BACKING 4         /* regular fd has an internal HVF handle */
@@ -282,8 +283,8 @@ static int receive_epoll_states(int sock) {
 /* A large table does not fit in one Darwin SCM_RIGHTS control message.
  * Both peers know the exact count (including auxiliary handles) and use
  * one data byte per batch to keep rights aligned on the stream socket.
- * Wait for the receiver to drain each non-final batch: multiple small
- * sends can otherwise still hit EMSGSIZE with rights in flight. */
+ * Wait until the receiver has consumed all preceding data before each
+ * batch. Even one descriptor can hit EMSGSIZE behind queued map data. */
 #define IPC_RIGHTS_BATCH 64
 typedef union {
     struct cmsghdr align;
@@ -294,6 +295,8 @@ static int send_fds(int sock, const int *fds, int count) {
     char marker = 'F';
     struct iovec iov = { .iov_base = &marker, .iov_len = 1 };
     while (count > 0) {
+        char ready;
+        if (ipc_read_all(sock, &ready, 1) < 0 || ready != 'A') return -1;
         int batch = count < IPC_RIGHTS_BATCH ? count : IPC_RIGHTS_BATCH;
         ipc_rights_t control = {0};
         struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
@@ -313,10 +316,6 @@ static int send_fds(int sock, const int *fds, int count) {
         }
         fds += batch;
         count -= batch;
-        if (count) {
-            char ack;
-            if (ipc_read_all(sock, &ack, 1) < 0 || ack != 'A') return -1;
-        }
     }
     return 0;
 }
@@ -325,6 +324,7 @@ static int send_fds(int sock, const int *fds, int count) {
 static int recv_fds(int sock, int *fds, int count) {
     int received = 0;
     while (received < count) {
+        if (ipc_write_all(sock, "A", 1) < 0) goto fail;
         int batch = count - received;
         if (batch > IPC_RIGHTS_BATCH) batch = IPC_RIGHTS_BATCH;
         char marker;
@@ -350,11 +350,65 @@ static int recv_fds(int sock, int *fds, int count) {
         received += (int)(size / sizeof(int));
         if (marker != 'F' || (msg.msg_flags & MSG_CTRUNC) ||
             size != batch * sizeof(int)) goto fail;
-        if (received < count && ipc_write_all(sock, "A", 1) < 0) goto fail;
     }
     return 0;
 fail:
     for (int i = 0; i < received; i++) close(fds[i]);
+    return -1;
+}
+
+/* The snapshot owns one descriptor per view. Transfer them as one table
+ * in list order so the existing bounded rights batches also cover tiles. */
+static int send_file_maps(int sock, const hl_file_map_t *maps) {
+    uint32_t count = 0;
+    for (const hl_file_map_t *m = maps; m; m = m->next) count++;
+    if (ipc_write_all(sock, &count, sizeof(count)) < 0) return -1;
+    if (!count) return 0;
+    int *fds = malloc(count * sizeof(*fds));
+    if (!fds) return -1;
+    uint32_t i = 0;
+    for (const hl_file_map_t *m = maps; m; m = m->next) fds[i++] = m->fd;
+    int rc = send_fds(sock, fds, (int)count);
+    free(fds);
+    for (const hl_file_map_t *m = maps; rc == 0 && m; m = m->next) {
+        rc = ipc_write_all(sock, &m->record, sizeof(m->record));
+        if (rc == 0)
+            rc = ipc_write_all(sock, m->live, m->record.length / 4096);
+    }
+    return rc;
+}
+
+static int recv_file_maps(int sock, guest_t *g) {
+    uint32_t count;
+    /* Every view occupies at least one host page of the IPA band. */
+    if (ipc_read_all(sock, &count, sizeof(count)) < 0 ||
+        count > HL_FILE_MAP_BYTES / vm_page_size) return -1;
+    if (!count) return 0;
+    int *fds = malloc(count * sizeof(*fds));
+    if (!fds) return -1;
+    if (recv_fds(sock, fds, (int)count) < 0) {
+        free(fds);
+        return -1;
+    }
+    uint32_t i = 0;
+    while (i < count) {
+        hl_file_map_record_t r;
+        if (ipc_read_all(sock, &r, sizeof(r)) < 0 || !r.length ||
+            (r.length & 4095) || r.length > HL_FILE_MAP_BYTES) goto fail;
+        size_t pages = r.length / 4096;
+        unsigned char *live = malloc(pages);
+        if (!live) goto fail;
+        int rc = ipc_read_all(sock, live, pages);
+        /* Import consumes its descriptor even on failure. */
+        if (rc == 0) rc = hl_file_mmap_import(g, &r, fds[i++], live);
+        free(live);
+        if (rc < 0) goto fail;
+    }
+    free(fds);
+    return 0;
+fail:
+    while (i < count) close(fds[i++]);
+    free(fds);
     return -1;
 }
 
@@ -802,38 +856,10 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
         }
     }
 
-    {
-        uint32_t count;
-        if (ipc_read_all(ipc_fd, &count, sizeof(count)) < 0 ||
-            count > HL_FILE_MAP_MAX) {
-            guest_destroy(&g);
-            return 1;
-        }
-        for (uint32_t i = 0; i < count; i++) {
-            hl_file_map_record_t r;
-            if (ipc_read_all(ipc_fd, &r, sizeof(r)) < 0 ||
-                !r.length || (r.length & 4095) ||
-                r.length > 0x80000000ULL) {
-                guest_destroy(&g);
-                return 1;
-            }
-            size_t pages = r.length / 4096;
-            unsigned char *live = malloc(pages);
-            int fd;
-            if (!live || ipc_read_all(ipc_fd, live, pages) < 0 ||
-                recv_fds(ipc_fd, &fd, 1) < 0) {
-                free(live);
-                guest_destroy(&g);
-                return 1;
-            }
-            int rc = hl_file_mmap_import(&g, &r, fd, live);
-            free(live);
-            if (rc < 0) {
-                fprintf(stderr, "hl: fork-child: shared file import failed\n");
-                guest_destroy(&g);
-                return 1;
-            }
-        }
+    if (recv_file_maps(ipc_fd, &g) < 0) {
+        fprintf(stderr, "hl: fork-child: shared file import failed\n");
+        guest_destroy(&g);
+        return 1;
     }
 
     if (hl_vfs_mode() == HL_FS_ROOTED) {
@@ -2398,20 +2424,9 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     }
 
     /* External Stage-2 views are not part of the primary RAM snapshot. */
-    {
-        uint32_t count = 0;
-        for (hl_file_map_t *m = vm->file_maps; m; m = m->next) count++;
-        int rc = ipc_write_all(ipc_sock, &count, sizeof(count));
-        for (hl_file_map_t *m = vm->file_maps; rc == 0 && m; m = m->next) {
-            rc = ipc_write_all(ipc_sock, &m->record, sizeof(m->record));
-            if (rc == 0)
-                rc = ipc_write_all(ipc_sock, m->live, m->record.length / 4096);
-            if (rc == 0) rc = send_fds(ipc_sock, &m->fd, 1);
-        }
-        if (rc < 0) {
-            close(ipc_sock);
-            return -LINUX_ENOMEM;
-        }
+    if (send_file_maps(ipc_sock, vm->file_maps) < 0) {
+        close(ipc_sock);
+        return -LINUX_ENOMEM;
     }
 
     /* Sysroot path (for dynamic linker library resolution) */
