@@ -1,4 +1,4 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 #include "file_mmap.h"
 #include "syscall.h"
 #include "syscall_internal.h"
@@ -249,14 +249,17 @@ int hl_file_mmap_attach_fd(int fd, int backing) {
     return rc;
 }
 
-int hl_file_mmap_export_fd(int fd) {
-    int copy = -1;
+int hl_file_mmap_export_fd(int fd, int *copy) {
+    int rc = 0;
+    *copy = -1;
     pthread_mutex_lock(&fd_lock);
     if (fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].of &&
-        fd_table[fd].of->mmap_fd >= 0)
-        copy = fcntl(fd_table[fd].of->mmap_fd, F_DUPFD_CLOEXEC, 0);
+        fd_table[fd].of->mmap_fd >= 0) {
+        *copy = fcntl(fd_table[fd].of->mmap_fd, F_DUPFD_CLOEXEC, 0);
+        if (*copy < 0) rc = (int)linux_errno();
+    }
     pthread_mutex_unlock(&fd_lock);
-    return copy;
+    return rc;
 }
 
 void hl_file_mmap_prepare_fd(int fd) {
@@ -316,12 +319,17 @@ static int64_t mmap_locked(guest_t *g, uint64_t va, uint64_t length,
          * Reopen only the same inode for its internal backing handle.
          * Guest permissions still come from the original descriptor and
          * Stage-2 remains read-only. Never substitute a private snapshot. */
-        hl_file_mmap_prepare_fd(fd);
-        copy = hl_file_mmap_export_fd(fd);
+        int rc = hl_file_mmap_export_fd(fd, &copy);
+        if (rc < 0) return rc;
+        if (copy < 0 && st.st_nlink) {
+            hl_file_mmap_prepare_fd(fd);
+            rc = hl_file_mmap_export_fd(fd, &copy);
+            if (rc < 0) return rc;
+        }
         if (copy < 0) {
             hl_trace(HL_TRACE_PROC,
-                     "shared mmap readonly backing unavailable links=%u errno=%d",
-                     (unsigned)st.st_nlink, errno);
+                     "shared mmap readonly backing unavailable gfd=%d links=%u",
+                     fd, (unsigned)st.st_nlink);
             if (backing >= 0) close(backing);
             return -LINUX_EOPNOTSUPP;
         }

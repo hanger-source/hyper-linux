@@ -1,4 +1,4 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* fd_object.h — Ref-counted open-file descriptions and FD ops core
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -49,6 +49,7 @@ typedef struct guest guest_t;
 #define FD_DEVICE       14
 #define FD_SEQPACKET    15
 #define FD_NETLINK      16
+#define FD_STREAM_PAIR  17
 
 typedef int hl_fd_kind_t;
 

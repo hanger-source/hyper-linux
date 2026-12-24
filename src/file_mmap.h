@@ -1,4 +1,4 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 #ifndef HL_FILE_MMAP_H
 #define HL_FILE_MMAP_H
 
@@ -34,8 +34,9 @@ int hl_file_mmap_import(guest_t *g, const hl_file_map_record_t *record,
 void hl_file_mmap_lock(void);
 void hl_file_mmap_unlock(void);
 /* Retain HVF's backing handle before a guest unlinks a read-only file.
- * Export returns an owned duplicate; attach consumes it on every path. */
+ * Export sets *copy to an owned duplicate or -1 when no backing exists.
+ * Duplication errors fail the operation. Attach consumes fd on every path. */
 void hl_file_mmap_prepare_fd(int fd);
-int hl_file_mmap_export_fd(int fd);
+int hl_file_mmap_export_fd(int fd, int *copy);
 int hl_file_mmap_attach_fd(int fd, int backing);
 #endif

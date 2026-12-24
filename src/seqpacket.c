@@ -1,12 +1,14 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* AF_UNIX record transport on a native connection.
  * SPDX-License-Identifier: Apache-2.0
  *
- * Each native sendmsg sends exactly one byte with SCM_RIGHTS: an anonymous
+ * Each record sends exactly one byte with SCM_RIGHTS: an anonymous
  * payload file followed by the record's ancillary fds. Receiving one byte
  * therefore consumes exactly one record, even with concurrent writers.
  * The connection supplies blocking, poll/kqueue, shutdown and last-close
  * semantics; Darwin owns all queued references, including across fork.
+ * Stream pairs use the same ancillary header only when passing rights.
+ * Their bytes always travel directly in the original iovecs.
  */
 #include "seqpacket.h"
 
@@ -33,6 +35,7 @@ typedef struct {
 
 typedef struct {
     uint64_t state_mask;
+    uint64_t stream_pairs;
     hl_seqpacket_cred_t sender;
     uint32_t reserved;
 } record_header_t;
@@ -192,14 +195,14 @@ bool hl_seqpacket_is_fd(int fd) {
 }
 
 ssize_t hl_seqpacket_sendmsg(int fd, const struct msghdr *msg, int flags) {
-    return hl_seqpacket_sendmsg_state(fd, msg, flags, NULL);
+    return hl_pair_sendmsg(fd, msg, flags, true, NULL);
 }
 
-ssize_t hl_seqpacket_sendmsg_state(int fd, const struct msghdr *msg, int flags,
-                                  const int *state_fds) {
+ssize_t hl_pair_sendmsg(int fd, const struct msghdr *msg, int flags,
+                        bool record, const hl_rights_state_t *state) {
     if (flags & MSG_OOB) { errno = EOPNOTSUPP; return -1; }
     size_t size = 0;
-    for (int i = 0; i < msg->msg_iovlen; i++) {
+    for (int i = 0; record && i < msg->msg_iovlen; i++) {
         if (msg->msg_iov[i].iov_len > HL_SEQPACKET_MAX_RECORD - size) {
             errno = EMSGSIZE;
             return -1;
@@ -224,12 +227,15 @@ ssize_t hl_seqpacket_sendmsg_state(int fd, const struct msghdr *msg, int flags,
         memcpy(rights + nrights, CMSG_DATA(c), bytes);
         nrights += bytes / sizeof(int);
     }
-    record_header_t header = { .sender = sender_credentials() };
+    record_header_t header = {
+        .sender = sender_credentials(),
+        .stream_pairs = state ? state->stream_pairs : 0,
+    };
     size_t user_rights = nrights - 1;
-    for (size_t i = 0; state_fds && i < user_rights; i++) {
-        if (state_fds[i] >= 0) {
+    for (size_t i = 0; state && i < user_rights; i++) {
+        if (state->fds[i] >= 0) {
             header.state_mask |= UINT64_C(1) << i;
-            rights[nrights++] = state_fds[i];
+            rights[nrights++] = state->fds[i];
         }
     }
     char name[1024];
@@ -245,7 +251,7 @@ ssize_t hl_seqpacket_sendmsg_state(int fd, const struct msghdr *msg, int flags,
         return -1;
     }
     off_t offset = sizeof(header);
-    for (int i = 0; i < msg->msg_iovlen; i++) {
+    for (int i = 0; record && i < msg->msg_iovlen; i++) {
         const char *p = msg->msg_iov[i].iov_base;
         size_t remaining = msg->msg_iov[i].iov_len;
         while (remaining) {
@@ -270,7 +276,8 @@ ssize_t hl_seqpacket_sendmsg_state(int fd, const struct msghdr *msg, int flags,
     char token = 'R';
     struct iovec iov = { &token, 1 };
     struct msghdr wire = {
-        .msg_iov = &iov, .msg_iovlen = 1,
+        .msg_iov = record ? &iov : msg->msg_iov,
+        .msg_iovlen = record ? 1 : msg->msg_iovlen,
         .msg_control = control.bytes,
         .msg_controllen = (socklen_t)CMSG_SPACE(nrights * sizeof(int)),
     };
@@ -279,22 +286,31 @@ ssize_t hl_seqpacket_sendmsg_state(int fd, const struct msghdr *msg, int flags,
     c->cmsg_level = SOL_SOCKET;
     c->cmsg_type = SCM_RIGHTS;
     memcpy(CMSG_DATA(c), rights, nrights * sizeof(int));
-    ssize_t n = sendmsg(fd, &wire, flags & ~(MSG_EOR | MSG_TRUNC));
+    ssize_t n = sendmsg(fd, &wire, record ? flags & ~(MSG_EOR | MSG_TRUNC) : flags);
     int saved = errno;
     close(payload);
     errno = saved;
-    return n < 0 ? -1 : (ssize_t)size;
+    return record && n >= 0 ? (ssize_t)size : n;
 }
 
 ssize_t hl_seqpacket_recvmsg(int fd, struct msghdr *msg, int flags) {
-    return hl_seqpacket_recvmsg_state(fd, msg, flags, NULL, NULL);
+    return hl_pair_recvmsg(fd, msg, flags, true, NULL, NULL);
 }
 
-ssize_t hl_seqpacket_recvmsg_state(int fd, struct msghdr *msg, int flags,
-                                  hl_seqpacket_cred_t *credentials,
-                                  int *state_fds) {
+ssize_t hl_pair_recvmsg(int fd, struct msghdr *msg, int flags, bool record,
+                        hl_seqpacket_cred_t *credentials, hl_rights_state_t *state) {
     /* Darwin MSG_PEEK masks SCM_RIGHTS as fd 0 instead of duplicating them.
      * Refuse without consuming the record; never expose or close those zeros. */
+    if (!record && (!msg->msg_control || (flags & MSG_PEEK))) {
+        struct msghdr data = *msg;
+        data.msg_control = NULL;
+        data.msg_controllen = 0;
+        ssize_t n = recvmsg(fd, &data, flags);
+        msg->msg_flags = data.msg_flags;
+        msg->msg_namelen = data.msg_namelen;
+        msg->msg_controllen = 0;
+        return n;
+    }
     if (flags & (MSG_OOB | MSG_PEEK)) { errno = EOPNOTSUPP; return -1; }
     union {
         struct cmsghdr alignment;
@@ -303,16 +319,17 @@ ssize_t hl_seqpacket_recvmsg_state(int fd, struct msghdr *msg, int flags,
     char token = 0;
     struct iovec iov = { &token, 1 };
     struct msghdr wire = {
-        .msg_iov = &iov, .msg_iovlen = 1,
+        .msg_iov = record ? &iov : msg->msg_iov,
+        .msg_iovlen = record ? 1 : msg->msg_iovlen,
         .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes),
     };
-    ssize_t n = recvmsg(fd, &wire, flags & ~(MSG_WAITALL | MSG_TRUNC));
+    ssize_t n = recvmsg(fd, &wire, record ? flags & ~(MSG_WAITALL | MSG_TRUNC) : flags);
     if (n < 0) return -1;
     socklen_t capacity = msg->msg_controllen;
     msg->msg_controllen = 0;
     msg->msg_namelen = 0;
-    msg->msg_flags = 0;
-    if (n == 0) return 0;
+    msg->msg_flags = record ? 0 : wire.msg_flags;
+    if (!wire.msg_controllen && (!record || !n)) return n;
     int rights[2 * HL_SEQPACKET_MAX_FDS + 1];
     size_t nrights = 0;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&wire); c;
@@ -329,11 +346,12 @@ ssize_t hl_seqpacket_recvmsg_state(int fd, struct msghdr *msg, int flags,
     }
     int saved = EPROTO;
     struct stat st;
-    if (token != 'R' || nrights == 0 || (wire.msg_flags & MSG_CTRUNC))
+    if ((record && token != 'R') || nrights == 0 || (wire.msg_flags & MSG_CTRUNC))
         goto fail;
     if (fstat(rights[0], &st) < 0 || !S_ISREG(st.st_mode) ||
         st.st_size < (off_t)sizeof(record_header_t) ||
-        st.st_size > (off_t)(HL_SEQPACKET_MAX_RECORD + sizeof(record_header_t))) {
+        st.st_size > (off_t)(HL_SEQPACKET_MAX_RECORD + sizeof(record_header_t)) ||
+        (!record && st.st_size != sizeof(record_header_t))) {
         if (getenv("HL_TRACE_SEQPACKET"))
             fprintf(stderr, "hl: seqpacket: invalid payload fd=%d errno=%d\n",
                     rights[0], errno);
@@ -346,7 +364,9 @@ ssize_t hl_seqpacket_recvmsg_state(int fd, struct msghdr *msg, int flags,
     if (state_count > nrights - 1) goto fail;
     size_t user_rights = nrights - 1 - state_count;
     if (user_rights > HL_SEQPACKET_MAX_FDS ||
-        (header.state_mask >> user_rights) != 0) goto fail;
+        ((header.state_mask | header.stream_pairs) >> user_rights) != 0 ||
+        (header.state_mask & header.stream_pairs)) goto fail;
+    if (state) state->stream_pairs = header.stream_pairs;
     if (credentials) *credentials = header.sender;
     size_t total = (size_t)st.st_size - sizeof(header), copied = 0;
     for (int i = 0; i < msg->msg_iovlen && copied < total; i++) {
@@ -364,7 +384,7 @@ ssize_t hl_seqpacket_recvmsg_state(int fd, struct msghdr *msg, int flags,
     }
     close(rights[0]);
     rights[0] = -1;
-    msg->msg_flags = copied < total ? MSG_TRUNC : MSG_EOR;
+    if (record) msg->msg_flags = copied < total ? MSG_TRUNC : MSG_EOR;
     size_t keep = 0;
     if (msg->msg_control && capacity >= CMSG_LEN(sizeof(int))) {
         keep = (capacity - CMSG_LEN(0)) / sizeof(int);
@@ -385,14 +405,14 @@ ssize_t hl_seqpacket_recvmsg_state(int fd, struct msghdr *msg, int flags,
         if (header.state_mask & (UINT64_C(1) << i))
             state_fd = rights[state_index++];
         if (i < keep) {
-            if (state_fds) state_fds[i] = state_fd;
+            if (state) state->fds[i] = state_fd;
             else if (state_fd >= 0) close(state_fd);
         } else {
             close(rights[i + 1]);
             if (state_fd >= 0) close(state_fd);
         }
     }
-    return (ssize_t)((flags & MSG_TRUNC) ? total : copied);
+    return record ? (ssize_t)((flags & MSG_TRUNC) ? total : copied) : n;
 fail:
     if (getenv("HL_TRACE_SEQPACKET"))
         fprintf(stderr, "hl: seqpacket: invalid record token=%d rights=%zu "

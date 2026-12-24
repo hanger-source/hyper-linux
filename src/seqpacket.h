@@ -1,4 +1,4 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* Record transport for Linux AF_UNIX socketpairs on Darwin.
  * SPDX-License-Identifier: Apache-2.0 */
 #ifndef HL_SEQPACKET_H
@@ -33,12 +33,17 @@ int hl_seqpacket_pair(int fds[2]);
 bool hl_seqpacket_is_fd(int fd);
 ssize_t hl_seqpacket_sendmsg(int fd, const struct msghdr *msg, int flags);
 ssize_t hl_seqpacket_recvmsg(int fd, struct msghdr *msg, int flags);
-/* state_fds parallels the SCM_RIGHTS array; -1 denotes an ordinary fd.
- * The receiver owns returned state fds, just like returned SCM_RIGHTS fds. */
-ssize_t hl_seqpacket_sendmsg_state(int fd, const struct msghdr *msg, int flags,
-                                  const int *state_fds);
-ssize_t hl_seqpacket_recvmsg_state(int fd, struct msghdr *msg, int flags,
-                                  hl_seqpacket_cred_t *credentials,
-                                  int *state_fds);
+/* Both ends of a guest socketpair understand these ancillary descriptors.
+ * Each state fd belongs to the corresponding guest right (-1 if absent).
+ * Preserve the endpoint kind when a pair is passed on to another process. */
+typedef struct {
+    int fds[HL_SEQPACKET_MAX_FDS];
+    uint64_t stream_pairs;
+} hl_rights_state_t;
+
+ssize_t hl_pair_sendmsg(int fd, const struct msghdr *msg, int flags,
+                        bool record, const hl_rights_state_t *state);
+ssize_t hl_pair_recvmsg(int fd, struct msghdr *msg, int flags, bool record,
+                        hl_seqpacket_cred_t *credentials, hl_rights_state_t *state);
 
 #endif

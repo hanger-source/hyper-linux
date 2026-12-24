@@ -1,4 +1,4 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* syscall.h — Linux aarch64 syscall dispatch for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -600,6 +600,7 @@ typedef struct {
 #define FD_DEVICE      14
 #define FD_SEQPACKET   15
 #define FD_NETLINK     16
+#define FD_STREAM_PAIR 17  /* AF_UNIX stream pair with two hl endpoints */
 
 /* Forward decls for open-file core (see fd_object.h). */
 struct hl_open_file;

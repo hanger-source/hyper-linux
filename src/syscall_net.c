@@ -1,4 +1,4 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* syscall_net.c — Socket/networking syscalls for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -259,6 +259,11 @@ static int is_seqpacket(int fd) {
            fd_table[fd].type == FD_SEQPACKET;
 }
 
+static int is_stream_pair(int fd) {
+    return fd >= 0 && fd < FD_TABLE_SIZE &&
+           fd_table[fd].type == FD_STREAM_PAIR;
+}
+
 static int is_netlink(int fd) {
     return fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type == FD_NETLINK;
 }
@@ -320,7 +325,9 @@ static ssize_t socket_sendmsg(int fd, int host_fd,
 
 static ssize_t socket_recvmsg_state(int fd, int host_fd,
                                     struct msghdr *msg, int flags,
-                                    int *state_fds) {
+                                    hl_rights_state_t *state) {
+    if (is_stream_pair(fd) && msg->msg_control)
+        return hl_pair_recvmsg(host_fd, msg, flags, false, NULL, state);
     if (!is_seqpacket(fd)) return recvmsg(host_fd, msg, flags);
     hl_fd_ref_t ref;
     if (hl_fd_get(fd, &ref) < 0) { errno = EBADF; return -1; }
@@ -336,8 +343,7 @@ static ssize_t socket_recvmsg_state(int fd, int host_fd,
         msg->msg_controllen -= prefix;
     }
     hl_seqpacket_cred_t credentials;
-    ssize_t n = hl_seqpacket_recvmsg_state(host_fd, msg, flags, &credentials,
-                                           state_fds);
+    ssize_t n = hl_pair_recvmsg(host_fd, msg, flags, true, &credentials, state);
     msg->msg_control = control;
     if (n >= 0 && msg->msg_flags) {
         if (prefix) {
@@ -359,9 +365,9 @@ static ssize_t socket_recvmsg(int fd, int host_fd,
     return socket_recvmsg_state(fd, host_fd, msg, flags, NULL);
 }
 
-static void close_seqpacket_states(int *fds) {
+static void close_rights_state(hl_rights_state_t *state) {
     for (int i = 0; i < HL_SEQPACKET_MAX_FDS; i++)
-        if (fds[i] >= 0) close(fds[i]);
+        if (state->fds[i] >= 0) close(state->fds[i]);
 }
 
 /* ---------- Address family translation ---------- */
@@ -918,7 +924,9 @@ int64_t sys_socketpair(guest_t *g, int domain, int type, int protocol,
         setsockopt(fds[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
     }
 
-    int kind = seqpacket ? FD_SEQPACKET : FD_SOCKET;
+    int kind = seqpacket ? FD_SEQPACKET :
+               mac_domain == AF_UNIX && real_type == SOCK_STREAM
+               ? FD_STREAM_PAIR : FD_SOCKET;
     int gfd0 = fd_alloc(kind, fds[0]);
     if (gfd0 < 0) {
         close(fds[0]); close(fds[1]);
@@ -1763,8 +1771,9 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
     uint8_t mac_ctrl[256];     /* macOS-format control for host sendmsg */
     uint8_t *ctrl_ptr = NULL;
     socklen_t ctrl_len = 0;
-    int state_fds[HL_SEQPACKET_MAX_FDS];
-    for (int i = 0; i < HL_SEQPACKET_MAX_FDS; i++) state_fds[i] = -1;
+    hl_rights_state_t rights = {0};
+    for (int i = 0; i < HL_SEQPACKET_MAX_FDS; i++) rights.fds[i] = -1;
+    int private_pair = is_seqpacket(fd) || is_stream_pair(fd);
     size_t rights_index = 0;
 
     if (lmsg.msg_control && lmsg.msg_controllen > 0 &&
@@ -1796,14 +1805,14 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
             if (lcmsg_level == LINUX_SOL_SOCKET && lcmsg_type == 2) {
                 hl_seqpacket_cred_t credentials;
                 if (ldata_len != sizeof(credentials)) {
-                    close_seqpacket_states(state_fds);
+                    close_rights_state(&rights);
                     return -LINUX_EINVAL;
                 }
                 memcpy(&credentials, linux_ctrl + lpos + 16,
                        sizeof(credentials));
                 if (credentials.pid != proc_get_pid() ||
                     credentials.uid != 1000 || credentials.gid != 1000) {
-                    close_seqpacket_states(state_fds);
+                    close_rights_state(&rights);
                     return -LINUX_EPERM;
                 }
                 if (!is_seqpacket(fd)) {
@@ -1820,7 +1829,7 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
                         peer.ss_family != AF_UNIX ||
                         getsockopt(host_fd, SOL_SOCKET, SO_TYPE, &type, &type_len) < 0 ||
                         type != SOCK_STREAM) {
-                        close_seqpacket_states(state_fds);
+                        close_rights_state(&rights);
                         return -LINUX_EOPNOTSUPP;
                     }
                 }
@@ -1854,32 +1863,42 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
                 size_t nfds = ldata_len / sizeof(int);
                 if (ldata_len % sizeof(int) ||
                     nfds > HL_SEQPACKET_MAX_FDS - rights_index) {
-                    close_seqpacket_states(state_fds);
+                    close_rights_state(&rights);
                     return -LINUX_EINVAL;
                 }
                 for (size_t i = 0; i < nfds; i++) {
                     if (is_netlink(fds[i])) {
-                        close_seqpacket_states(state_fds);
+                        close_rights_state(&rights);
                         return -LINUX_EOPNOTSUPP;
                     }
                     if (fd_to_host(fds[i]) < 0) {
-                        close_seqpacket_states(state_fds);
+                        close_rights_state(&rights);
                         return -LINUX_EBADF;
                     }
-                    if (is_seqpacket(fds[i])) {
-                        if (!is_seqpacket(fd)) {
-                            close_seqpacket_states(state_fds);
-                            return -LINUX_EOPNOTSUPP;
-                        }
+                    /* Only guest-created pairs have an hl receiver that
+                     * consumes the private metadata. Native peers must
+                     * never receive an internal handle or endpoint. */
+                    if (!private_pair &&
+                        (is_seqpacket(fds[i]) || is_stream_pair(fds[i]))) {
+                        close_rights_state(&rights);
+                        return -LINUX_EOPNOTSUPP;
+                    }
+                    if (is_stream_pair(fds[i])) {
+                        rights.stream_pairs |= UINT64_C(1) << (rights_index + i);
+                    } else if (is_seqpacket(fds[i])) {
                         int state = hl_seqpacket_export_state(fds[i]);
                         if (state < 0) {
-                            close_seqpacket_states(state_fds);
+                            close_rights_state(&rights);
                             return -LINUX_ENOMEM;
                         }
-                        state_fds[rights_index + i] = state;
-                    } else if (is_seqpacket(fd)) {
-                        state_fds[rights_index + i] =
-                            hl_file_mmap_export_fd(fds[i]);
+                        rights.fds[rights_index + i] = state;
+                    } else if (private_pair) {
+                        int rc = hl_file_mmap_export_fd(fds[i],
+                                                      &rights.fds[rights_index + i]);
+                        if (rc < 0) {
+                            close_rights_state(&rights);
+                            return rc;
+                        }
                     }
                 }
                 for (size_t i = 0; i < nfds; i++) {
@@ -1911,7 +1930,7 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
         int cc = unix_confine_begin(unix_dest_path, 1 /*leaf optional*/,
                                     &rel_un, &rel_len, &cf);
         if (cc < 0) {
-            close_seqpacket_states(state_fds);
+            close_rights_state(&rights);
             return cc;
         }
         if (cc == 1) {
@@ -1930,12 +1949,12 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
         .msg_flags = 0,
     };
 
-    ssize_t ret = is_seqpacket(fd)
-        ? hl_seqpacket_sendmsg_state(host_fd, &msg, mac_flags, state_fds)
+    ssize_t ret = is_seqpacket(fd) || (private_pair && rights_index)
+        ? hl_pair_sendmsg(host_fd, &msg, mac_flags, is_seqpacket(fd), &rights)
         : socket_sendmsg(fd, host_fd, &msg, mac_flags);
     hl_trace_socket_io(host_fd, "sendmsg", ret);
     int send_errno = errno;
-    close_seqpacket_states(state_fds);
+    close_rights_state(&rights);
     unix_confine_end(&cf);
     if (ret < 0) {
         errno = send_errno;
@@ -2030,9 +2049,9 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
         .msg_flags = 0,
     };
 
-    int state_fds[HL_SEQPACKET_MAX_FDS];
-    for (int i = 0; i < HL_SEQPACKET_MAX_FDS; i++) state_fds[i] = -1;
-    ssize_t ret = socket_recvmsg_state(fd, host_fd, &msg, mac_flags, state_fds);
+    hl_rights_state_t rights = {0};
+    for (int i = 0; i < HL_SEQPACKET_MAX_FDS; i++) rights.fds[i] = -1;
+    ssize_t ret = socket_recvmsg_state(fd, host_fd, &msg, mac_flags, &rights);
     hl_trace_socket_io(host_fd, "recvmsg", ret);
     if (ret < 0) return linux_errno();
 
@@ -2114,7 +2133,9 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
             uint8_t data_copy[256];
             uint8_t *data_src = CMSG_DATA(cmsg);
             if (cmsg->cmsg_level == SOL_SOCKET &&
-                cmsg->cmsg_type == SCM_RIGHTS && data_len > sizeof(data_copy)) {
+                cmsg->cmsg_type == SCM_RIGHTS &&
+                (data_len > sizeof(data_copy) ||
+                 rights_index + data_len / sizeof(int) > HL_SEQPACKET_MAX_FDS)) {
                 /* Cannot translate: close them rather than leaking host fds
                  * into the guest. */
                 int *rawfds = (int *)CMSG_DATA(cmsg);
@@ -2132,7 +2153,8 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
                 size_t nfds = data_len / sizeof(int);
                 for (size_t i = 0; i < nfds; i++) {
                     int host_recv_fd = fds[i];
-                    int kind = hl_seqpacket_is_fd(fds[i])
+                    int kind = (rights.stream_pairs & (UINT64_C(1) << (rights_index + i)))
+                               ? FD_STREAM_PAIR : hl_seqpacket_is_fd(fds[i])
                                ? FD_SEQPACKET : FD_REGULAR;
                     int gfd = fd_alloc(kind, fds[i]);
                     if (gfd < 0) {
@@ -2140,8 +2162,8 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
                         fds[i] = -1;
                     } else {
                         if (kind == FD_SEQPACKET) {
-                            int state = state_fds[rights_index + i];
-                            state_fds[rights_index + i] = -1;
+                            int state = rights.fds[rights_index + i];
+                            rights.fds[rights_index + i] = -1;
                             if (state < 0 ||
                                 hl_seqpacket_attach_state(gfd, state) < 0) {
                                 sys_close(gfd);
@@ -2149,9 +2171,9 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
                                 lmsg.msg_flags |= LINUX_MSG_CTRUNC;
                                 continue;
                             }
-                        } else if (state_fds[rights_index + i] >= 0) {
-                            int backing = state_fds[rights_index + i];
-                            state_fds[rights_index + i] = -1;
+                        } else if (rights.fds[rights_index + i] >= 0) {
+                            int backing = rights.fds[rights_index + i];
+                            rights.fds[rights_index + i] = -1;
                             if (hl_file_mmap_attach_fd(gfd, backing) < 0) {
                                 sys_close(gfd);
                                 fds[i] = -1;
@@ -2188,7 +2210,7 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
             lpos += lcmsg_space;
         }
 
-        close_seqpacket_states(state_fds);
+        close_rights_state(&rights);
         if (lpos > 0) {
             if (guest_write(g, lmsg.msg_control, linux_ctrl, lpos) < 0)
                 return -LINUX_EFAULT;
@@ -2201,7 +2223,7 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
                 return -LINUX_EFAULT;
         }
     } else {
-        close_seqpacket_states(state_fds);
+        close_rights_state(&rights);
         /* No control messages — write controllen=0 to prevent guest from
          * reading uninitialized cmsg buffer via CMSG_FIRSTHDR. */
         uint64_t zero64 = 0;
@@ -2227,10 +2249,10 @@ address_fault:
         if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
             c->cmsg_len < CMSG_LEN(0)) continue;
         size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-        int *rights = (int *)CMSG_DATA(c);
-        for (size_t i = 0; i < n; i++) close(rights[i]);
+        int *raw = (int *)CMSG_DATA(c);
+        for (size_t i = 0; i < n; i++) close(raw[i]);
     }
-    close_seqpacket_states(state_fds);
+    close_rights_state(&rights);
     return -LINUX_EFAULT;
 }
 
