@@ -1,4 +1,4 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* syscall_exec.c — execve syscall handler for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -335,14 +335,14 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
         }
     }
 
-    if (fork_vfork_exec(g) < 0) {
+    if (fork_prepare_exec(g) < 0) {
         free(argv_buf);
         free(envp_buf);
         return -LINUX_ENOMEM;
     }
 
     /* === POINT OF NO RETURN ===
-     * guest_reset() zeroes all guest memory — the old process image is gone.
+     * Fork children may already have switched to fresh backing.
      * All validation that can fail gracefully MUST happen above this line.
      * Failures below are unrecoverable — we exit fatally, matching the
      * Linux kernel's behavior (SIGKILL after exec PNR). */
@@ -665,6 +665,8 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
             exit(128);
         }
 
+        if (vdso_addr)
+            vdso_publisher_start(g);
         sp = build_linux_stack(g, g->stack_top,
                                rosetta_argc, rosetta_argv,
                                envp_const, &rr.rosetta_info,

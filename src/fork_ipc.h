@@ -1,4 +1,4 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* fork_ipc.h — Fork/clone IPC for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -20,9 +20,9 @@
  * Returns the process exit code. */
 int fork_child_main(int ipc_fd, int verbose, int timeout_sec);
 
-/* Detach a vfork child's shared address space at exec's point of no return.
+/* Drop inherited fork backing at exec and release a suspended vfork parent.
  * Returns -1 before changing memory if allocation fails. */
-int fork_vfork_exec(guest_t *g);
+int fork_prepare_exec(guest_t *g);
 
 /* Clone syscall: spawn a new host hl process with IPC state transfer.
  * Returns child guest PID to parent, or negative Linux errno. */

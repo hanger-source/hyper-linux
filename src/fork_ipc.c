@@ -61,11 +61,16 @@
 #define IPC_FD_MMAP_BACKING 4         /* regular fd has an internal HVF handle */
 
 static int vfork_notify_fd = -1;
+static int inherited_snapshot;
 
-int fork_vfork_exec(guest_t *g) {
-    /* Ordinary fork children also need fresh backing on exec: their private
-     * mapping cannot back later forks and otherwise forces a huge IPC copy. */
-    if (vfork_notify_fd < 0 && (g->shm_fd >= 0 || g->is_rosetta)) return 0;
+int fork_prepare_exec(guest_t *g) {
+    /* An ordinary fork owns an APFS snapshot. Clearing its inherited mappings
+     * on exec would dirty every page of the parent image. Discard the snapshot
+     * as a unit, but never replace host_base under another guest thread.
+     * vfork must detach, and anonymous guests need backing for later forks. */
+    if (g->is_rosetta) return 0;
+    if (vfork_notify_fd < 0 && g->shm_fd >= 0 &&
+        (!inherited_snapshot || thread_active_count() != 1)) return 0;
     char name[] = "/tmp/hl-exec-XXXXXX";
     int backing = mkstemp(name);
     if (backing < 0) return -1;
@@ -81,7 +86,11 @@ int fork_vfork_exec(guest_t *g) {
         close(backing);
         return -1;
     }
-    /* Do not touch inherited PTEs: vfork still shares them with its parent. */
+    /* The time publisher writes through host_base even in a fork child.
+     * Join it before unmapping. The new image starts it after building vDSO.
+     * Restore all stage-2 overlays while the original backing is still valid. */
+    vdso_publisher_stop();
+    hl_shm_detach_all(g);
     hl_file_mmap_clear(g);
     HV_CHECK(hv_vm_unmap(GUEST_IPA_BASE, g->guest_size));
     HV_CHECK(hv_vm_map(memory, GUEST_IPA_BASE, g->guest_size,
@@ -90,6 +99,7 @@ int fork_vfork_exec(guest_t *g) {
     g->host_base = memory;
     if (g->shm_fd >= 0) close(g->shm_fd);
     g->shm_fd = backing;
+    inherited_snapshot = 0;
     /* Fresh memory is already zero; do not fault in the old image's pages. */
     guest_region_clear(g);
     if (vfork_notify_fd >= 0) close(vfork_notify_fd);
@@ -1056,6 +1066,7 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
         return 1;
     }
 
+    inherited_snapshot = hdr.has_shm == 1;
     if (hdr.has_shm == 2)
         vfork_notify_fd = ipc_fd;
     else
