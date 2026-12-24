@@ -1,0 +1,522 @@
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -237,7 +237,8 @@
+    return true;
+ }
+ 
+-#ifdef __APPLE__
++extern int hl_shared_fd(uint64_t size);
++
+ static bool
+ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
+                                      uint32_t res_id,
+@@ -246,35 +247,7 @@
+ {
+    assert(!vkr_context_get_resource(ctx, res_id));
+ 
+-   void *mmap_ptr = mmap(NULL, blob_size, PROT_WRITE | PROT_READ, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+-   if (mmap_ptr == MAP_FAILED) {
+-      return false;
+-   }
+-
+-   if (!vkr_context_import_resource_internal(ctx, res_id, blob_size,
+-                                             VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr)) {
+-      munmap(mmap_ptr, blob_size);
+-      return false;
+-   }
+-
+-   *out_blob = (struct virgl_context_blob){
+-      .type = VIRGL_RESOURCE_OPAQUE_HANDLE,
+-      .map_ptr = (uint64_t) mmap_ptr,
+-      .map_info = VIRGL_RENDERER_MAP_CACHE_CACHED,
+-   };
+-
+-   return true;
+-}
+-#else
+-static bool
+-vkr_context_create_resource_from_shm(struct vkr_context *ctx,
+-                                     uint32_t res_id,
+-                                     uint64_t blob_size,
+-                                     struct virgl_context_blob *out_blob)
+-{
+-   assert(!vkr_context_get_resource(ctx, res_id));
+-
+-   int fd = os_create_anonymous_file(blob_size, "vkr-shmem");
++   int fd = hl_shared_fd(blob_size);
+    if (fd < 0)
+       return false;
+ 
+@@ -299,7 +272,6 @@
+ 
+    return true;
+ }
+-#endif
+ 
+ static bool
+ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
+@@ -332,8 +304,11 @@
+       }
+    }
+ 
+-   if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, blob.type, res_fd,
+-                                             NULL)) {
++   /* Only the command ring is a stream. Imported device memory is
++    * owned by the VkDeviceMemory object, never by the command decoder. */
++   const enum virgl_resource_fd_type type =
++      blob.type == VIRGL_RESOURCE_FD_SHM ? VIRGL_RESOURCE_FD_INVALID : blob.type;
++   if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, type, res_fd, NULL)) {
+       if (res_fd >= 0)
+          close(res_fd);
+       close(blob.u.fd);
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -192,13 +192,8 @@
+    if (!vkr_context_create_resource(ctx, res_id, blob_id, blob_size, blob_flags, &blob))
+       return false;
+ 
+-#ifdef __APPLE__
+-   assert(blob.type == VIRGL_RESOURCE_OPAQUE_HANDLE);
+-   *out_map_ptr = blob.map_ptr;
+-#else
+-   assert(blob.type == VIRGL_RESOURCE_FD_SHM || blob.type == VIRGL_RESOURCE_FD_DMABUF ||
+-          blob.type == VIRGL_RESOURCE_FD_OPAQUE);
+-#endif
++   assert(blob.type == VIRGL_RESOURCE_FD_SHM);
++   *out_map_ptr = 0;
+ 
+    *out_fd_type = blob.type;
+    *out_res_fd = blob.u.fd;
+--- a/src/venus_context.c
++++ b/src/venus_context.c
+@@ -7,13 +7,6 @@
+ #include "virgl_util.h"
+ 
+ #include "venus/vkr_renderer.h"
+-
+-struct venus_fence {
+-   uint32_t flags;
+-   uint32_t seqno;
+-   uint64_t fence_id;
+-   struct list_head head;
+-};
+ 
+ struct list_head contexts;
+ 
+@@ -121,7 +114,7 @@
+    enum virgl_resource_fd_type fd_type;
+    uint32_t map_info;
+    uint64_t map_ptr;
+-   struct virgl_resource_vulkan_info vulkan_info;
++   struct virgl_resource_vulkan_info vulkan_info = {0};
+ 
+    if (!vkr_renderer_create_resource(base->ctx_id, res_id, blob_id, blob_size, blob_flags,
+                                      &fd_type, &res_fd, &map_info, &map_ptr, &vulkan_info)) {
+@@ -161,159 +154,27 @@
+    return 0;
+ }
+ 
+-static bool
+-venus_fence_is_signaled(const struct venus_fence *fence, uint32_t cur_seqno)
+-{
+-   /* takes wrapping into account */
+-   const uint32_t d = cur_seqno - fence->seqno;
+-   return d < INT32_MAX;
+-}
+-
+-static struct venus_fence *
+-venus_context_alloc_fence(struct venus_context *ctx)
+-{
+-   struct venus_fence *fence = NULL;
+-
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_lock(&ctx->free_fences_mutex);
+-
+-   if (!list_is_empty(&ctx->free_fences)) {
+-      fence = list_first_entry(&ctx->free_fences, struct venus_fence, head);
+-      list_del(&fence->head);
+-   }
+-
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_unlock(&ctx->free_fences_mutex);
+-
+-   return fence ? fence : malloc(sizeof(*fence));
+-}
+-
+-static void
+-venus_context_free_fence(struct venus_context *ctx, struct venus_fence *fence)
+-{
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_lock(&ctx->free_fences_mutex);
+-
+-   list_add(&fence->head, &ctx->free_fences);
+-
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_unlock(&ctx->free_fences_mutex);
+-}
+-
+-#if 0
+-static uint32_t
+-venus_context_load_timeline_seqno(struct venus_context *ctx, uint32_t ring_idx)
+-{
+-   return atomic_load(&ctx->timeline_seqnos[ring_idx]);
+-}
+-#endif
+-
+-static void
+-venus_context_retire_fences_internal(struct venus_context *ctx, uint32_t ring_idx, uint32_t seqno)
+-{
+-   struct venus_timeline *timeline = &ctx->timelines[ring_idx];
+-
+-   timeline->cur_seqno = seqno;
+-   //timeline->cur_seqno_stall_count = 0;
+-
+-   //fprintf(stderr, "%s: ring_idx=%d seqno=%d\n", __func__, ring_idx, seqno);
+-
+-   list_for_each_entry_safe (struct venus_fence, fence, &timeline->fences, head) {
+-      if (!venus_fence_is_signaled(fence, timeline->cur_seqno))
+-         return;
+-
+-      //fprintf(stderr, "%s: fence_retire ring_idx=%d seqno=%d\n", __func__, ring_idx, seqno);
+-      ctx->base.fence_retire(&ctx->base, ring_idx, fence->fence_id);
+-
+-      list_del(&fence->head);
+-      venus_context_free_fence(ctx, fence);
+-   }
+-}
+-
+-static void
+-venus_context_retire_fences(struct virgl_context *base)
+-{
+-   fprintf(stderr, "%s: UNIMPLEMENTED\n", __func__);
+-#if 0
+-   struct proxy_context *ctx = (struct proxy_context *)base;
+-
+-   uint64_t new_busy_mask = 0;
+-   uint64_t old_busy_mask = ctx->timeline_busy_mask;
+-   while (old_busy_mask) {
+-      const uint32_t ring_idx = u_bit_scan64(&old_busy_mask);
+-      const uint32_t cur_seqno = proxy_context_load_timeline_seqno(ctx, ring_idx);
+-      if (!proxy_context_retire_timeline_fences_locked(ctx, ring_idx, cur_seqno))
+-         new_busy_mask |= 1ull << ring_idx;
+-   }
+-
+-   ctx->timeline_busy_mask = new_busy_mask;
+-
+-   if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-      mtx_unlock(&ctx->timeline_mutex);
+-#endif
+-}
+-
+-static int
+-venus_context_get_fencing_fd(struct virgl_context *base)
+-{
+-   struct venus_context *ctx = (struct venus_context *)base;
+-
+-   //fprintf(stderr, "%s: UNIMPLEMENTED\n", __func__);
+-
+-   //assert(!(venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB));
+-   //return ctx->sync_thread.fence_eventfd;
+-}
+-
+-static int
+-venus_context_submit_fence(struct virgl_context *base,
+-                           uint32_t flags,
+-                           uint32_t ring_idx,
+-                           uint64_t fence_id)
+-{
+-   struct venus_context *ctx = (struct venus_context *)base;
+-   const uint64_t old_busy_mask = ctx->timeline_busy_mask;
+-
+-   //fprintf(stderr, "%s: ring_idx=%d fence_id=%llu\n", __func__, ring_idx, fence_id);
+-
++/* vkr notifies vtest directly on completion. Keep the full opaque
++ * fence ID. It identifies a submission, not a 32-bit timeline value. */
++static void
++venus_context_retire_fences(UNUSED struct virgl_context *base)
++{
++}
++
++static int
++venus_context_get_fencing_fd(UNUSED struct virgl_context *base)
++{
++   return -1;
++}
++
++static int
++venus_context_submit_fence(struct virgl_context *base, uint32_t flags,
++                           uint32_t ring_idx, uint64_t fence_id)
++{
+    if (ring_idx >= VENUS_CONTEXT_TIMELINE_COUNT)
+       return -EINVAL;
+-
+-   struct venus_timeline *timeline = &ctx->timelines[ring_idx];
+-   struct venus_fence *fence = venus_context_alloc_fence(ctx);
+-   if (!fence)
+-      return -ENOMEM;
+-
+-   fence->flags = flags;
+-   fence->seqno = timeline->next_seqno++;
+-   fence->fence_id = fence_id;
+-
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_lock(&ctx->timeline_mutex);
+-
+-   list_addtail(&fence->head, &timeline->fences);
+-   ctx->timeline_busy_mask |= 1ull << ring_idx;
+-
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_unlock(&ctx->timeline_mutex);
+-
+-   if (vkr_renderer_submit_fence(base->ctx_id, flags, ring_idx, fence_id))
+-      return 0;
+-
+-   /* recover timeline fences and busy_mask on submit_fence request failure */
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_lock(&ctx->timeline_mutex);
+-
+-   list_del(&fence->head);
+-   ctx->timeline_busy_mask = old_busy_mask;
+-
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_unlock(&ctx->timeline_mutex);
+-
+-   venus_context_free_fence(ctx, fence);
+-   //fprintf(stderr, "%s: failed to submit fence\n", __func__);
+-   return -1;
+-}
+-
++   return vkr_renderer_submit_fence(base->ctx_id, flags, ring_idx, fence_id) ? 0 : -EIO;
++}
+ 
+ static struct venus_context *
+ venus_lookup_context(uint32_t ctx_id)
+@@ -349,8 +210,6 @@
+ 
+    vkr_renderer_destroy_context(base->ctx_id);
+ 
+-   list_for_each_entry_safe (struct venus_fence, fence, &ctx->free_fences, head)
+-      free(fence);
+    venus_context_resource_table_fini(ctx);
+ 
+    venus_remove_context(ctx);
+@@ -373,15 +232,6 @@
+    ctx->base.submit_fence = venus_context_submit_fence;
+ }
+ 
+-static void
+-venus_context_init_timelines(struct venus_context *ctx)
+-{
+-   for (uint32_t i = 0; i < ARRAY_SIZE(ctx->timelines); i++) {
+-      struct venus_timeline *timeline = &ctx->timelines[i];
+-      list_inithead(&timeline->fences);
+-   }
+-}
+-
+ struct virgl_context *
+ venus_context_create(uint32_t ctx_id,
+                      uint32_t ctx_flags,
+@@ -403,8 +253,6 @@
+ 
+    venus_context_init_base(ctx);
+    venus_context_resource_table_init(ctx);
+-   venus_context_init_timelines(ctx);
+-   list_inithead(&ctx->free_fences);
+    venus_add_context(ctx);
+ 
+    return &ctx->base;
+@@ -415,7 +263,7 @@
+                              const char *message,
+                              UNUSED void* user_data)
+ {
+-   //fprintf(stderr, "%s: %s\n", __func__, message);
++   if (getenv("HL_VENUS_DEBUG")) fprintf(stderr, "Venus %s\n", message);
+ }
+ 
+ static void
+@@ -424,8 +272,7 @@
+    struct venus_context *ctx = venus_lookup_context(ctx_id);
+    assert(ctx);
+ 
+-   const uint32_t seqno = (uint32_t)fence_id;
+-   venus_context_retire_fences_internal(ctx, ring_idx, seqno);
++   ctx->base.fence_retire(&ctx->base, ring_idx, fence_id);
+ }
+ 
+ static const struct vkr_renderer_callbacks venus_state_cbs = {
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -43,6 +43,10 @@
+ #include "util/u_double_list.h"
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
++#include <sys/stat.h>
++#include <spawn.h>
++extern char **environ;
++static char *executable;
+ #include "vtest.h"
+ #include "vtest_protocol.h"
+ #include "virglrenderer.h"
+@@ -136,8 +140,17 @@
+ while (__AFL_LOOP(1000)) {
+ #endif
+ 
+-   vtest_server_getenv();
+-   vtest_server_parse_args(argc, argv);
++   if (argc != 2)
++      return 2;
++   executable = argv[0];
++   if (!strcmp(argv[1], "--worker")) {
++      server.main_server = server.do_fork = server.loop = false;
++   } else if (argv[1][0] == '/') {
++      server.socket_name = argv[1];
++   } else {
++      return 2;
++   }
++   server.ctx_flags = VIRGL_RENDERER_VENUS | VIRGL_RENDERER_NO_VIRGL;
+ 
+    list_inithead(&server.new_clients);
+    list_inithead(&server.active_clients);
+@@ -286,7 +299,7 @@
+ 
+    if (server.venus) {
+       server.ctx_flags |= VIRGL_RENDERER_VENUS;
+-      server.ctx_flags |= VIRGL_RENDERER_RENDER_SERVER;
++      /* The Venus decoder runs in this worker. */
+    }
+ }
+ 
+@@ -399,7 +412,11 @@
+ 
+    snprintf(un.sun_path, sizeof(un.sun_path), "%s", server.socket_name);
+ 
+-   unlink(un.sun_path);
++   if (strlen(server.socket_name) >= sizeof(un.sun_path)) {
++      errno = ENAMETOOLONG;
++      goto err;
++   }
++   umask(0077);
+ 
+    if (bind(server.socket, (struct sockaddr *)&un, sizeof(un)) < 0) {
+       goto err;
+@@ -526,43 +543,31 @@
+    }
+ }
+ 
+-static pid_t vtest_server_fork(void)
+-{
+-   pid_t pid = fork();
+-
+-   if (pid == 0) {
+-      /* child */
+-      vtest_server_set_signal_segv();
+-      vtest_server_close_socket();
+-      server.main_server = false;
+-      server.do_fork = false;
+-      server.loop = false;
+-      server.multi_clients = false;
+-   }
+-
+-   return pid;
+-}
+-
++/* Metal shader compilation uses XPC. A fork without exec loses the
++ * connection to MTLCompilerService. Spawn a fresh worker per client. */
+ static void vtest_server_fork_clients(void)
+ {
+    struct vtest_client *client, *tmp;
+-
+    LIST_FOR_EACH_ENTRY_SAFE(client, tmp, &server.new_clients, head) {
+-      if (vtest_server_fork()) {
+-         /* parent: move new clients to the inactive list */
+-         list_del(&client->head);
+-         list_addtail(&client->head, &server.inactive_clients);
+-      } else {
+-         /* child: move the first new client to the active list */
+-         list_del(&client->head);
+-         list_addtail(&client->head, &server.active_clients);
+-
+-         /* move the rest new clients to the inactive list */
+-         LIST_FOR_EACH_ENTRY_SAFE(client, tmp, &server.new_clients, head) {
+-            list_del(&client->head);
+-            list_addtail(&client->head, &server.inactive_clients);
++      posix_spawn_file_actions_t actions;
++      int rc = posix_spawn_file_actions_init(&actions);
++      if (!rc) {
++         rc = posix_spawn_file_actions_adddup2(&actions, client->in_fd, STDIN_FILENO);
++         if (!rc)
++            rc = posix_spawn_file_actions_addclose(&actions, server.socket);
++         if (!rc)
++            rc = posix_spawn_file_actions_addclose(&actions, client->in_fd);
++         if (!rc) {
++            char *args[] = {executable, "--worker", NULL};
++            pid_t pid;
++            rc = posix_spawn(&pid, executable, &actions, NULL, args, environ);
+          }
+-      }
++         posix_spawn_file_actions_destroy(&actions);
++      }
++      if (rc)
++         fprintf(stderr, "Vulkan worker creation failed: %d\n", rc);
++      list_del(&client->head);
++      list_addtail(&client->head, &server.inactive_clients);
+    }
+ }
+ 
+@@ -615,7 +620,10 @@
+ {
+    bool run = true;
+ 
+-   if (server.read_file) {
++   if (!server.main_server) {
++      if (vtest_server_add_client(0, 0))
++         exit(EXIT_FAILURE);
++   } else if (server.read_file) {
+       vtest_server_open_read_file();
+    } else {
+       vtest_server_open_socket();
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -1,3 +1,4 @@
++#include <unistd.h>
+ /*
+  * Copyright 2020 Google LLC
+  * SPDX-License-Identifier: MIT
+@@ -367,6 +368,21 @@
+ }
+ 
+ static void
++hl_report_submit(VkResult result, uint32_t count)
++{
++   static atomic_ulong submissions;
++   if (!count || !getenv("HL_VENUS_STATS"))
++      return;
++   if (result != VK_SUCCESS) {
++      fprintf(stderr, "Vulkan %d error %d\n", getpid(), result);
++      return;
++   }
++   unsigned long n = atomic_fetch_add(&submissions, 1) + 1;
++   if (!(n & (n - 1)))
++      fprintf(stderr, "Vulkan %d submissions %lu\n", getpid(), n);
++}
++
++static void
+ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkQueueSubmit *args)
+ {
+@@ -379,6 +395,7 @@
+    args->ret =
+       vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
+    mtx_unlock(&queue->vk_mutex);
++   hl_report_submit(args->ret, args->submitCount);
+ }
+ 
+ static void
+@@ -418,6 +435,7 @@
+    args->ret =
+       vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
+    mtx_unlock(&queue->vk_mutex);
++   hl_report_submit(args->ret, args->submitCount);
+ }
+ 
+ static void

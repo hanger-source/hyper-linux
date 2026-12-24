@@ -1,0 +1,21 @@
+[constants]
+root = '@SYSROOT@'
+llvm = '/opt/homebrew/opt/llvm/bin/'
+base = ['--target=aarch64-linux-gnu','--sysroot='+root,'--gcc-toolchain='+root+'/usr','-Wno-unused-command-line-argument']
+[binaries]
+c = [llvm+'clang'] + base
+cpp = [llvm+'clang++'] + base
+ar = llvm+'llvm-ar'
+strip = llvm+'llvm-strip'
+pkg-config = '/opt/homebrew/bin/pkg-config'
+c_ld = 'lld'
+cpp_ld = 'lld'
+[properties]
+sys_root = root
+pkg_config_libdir = [root+'/usr/lib/aarch64-linux-gnu/pkgconfig',root+'/usr/lib/pkgconfig',root+'/usr/share/pkgconfig']
+needs_exe_wrapper = true
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'armv8-a'
+endian = 'little'

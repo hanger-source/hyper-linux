@@ -1,0 +1,300 @@
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -87,6 +87,18 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    /* append extensions for our own use */
+    const char **exts = NULL;
+    uint32_t ext_count = args->pCreateInfo->enabledExtensionCount;
++#ifdef __APPLE__
++   if (physical_dev->properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
++      args->ret = VK_ERROR_INCOMPATIBLE_DRIVER;
++      return;
++   }
++   if (!physical_dev->EXT_external_memory_host) {
++      vkr_log("native device cannot import host pages for Venus");
++      args->ret = VK_ERROR_EXTENSION_NOT_PRESENT;
++      return;
++   }
++   ext_count++;
++#endif
+    ext_count += physical_dev->KHR_external_memory_fd;
+    ext_count += physical_dev->EXT_external_memory_dma_buf;
+    ext_count += physical_dev->KHR_external_fence_fd;
+@@ -100,6 +112,9 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+          exts[i] = args->pCreateInfo->ppEnabledExtensionNames[i];
+ 
+       ext_count = args->pCreateInfo->enabledExtensionCount;
++#ifdef __APPLE__
++      exts[ext_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
++#endif
+       if (physical_dev->KHR_external_memory_fd)
+          exts[ext_count++] = "VK_KHR_external_memory_fd";
+       if (physical_dev->EXT_external_memory_dma_buf)
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -10,6 +10,76 @@
+ #include "vkr_device_memory_gen.h"
+ #include "vkr_physical_device.h"
+ 
++#ifdef __APPLE__
++#include <sys/mman.h>
++#include <unistd.h>
++
++extern int hl_shared_fd(uint64_t size);
++
++/* Import exactly the pages vtest will pass to the guest. A pointer returned
++ * by vkMapMemory alone is local to the renderer and cannot cross the socket. */
++static void
++vkr_allocate_shared_pages(struct vkr_context *ctx, struct vkr_device *dev,
++                          struct vn_command_vkAllocateMemory *args, uint32_t flags)
++{
++   const VkMemoryAllocateInfo *request = args->pAllocateInfo;
++   const uint64_t mask = (uint64_t)getpagesize() - 1;
++   if (!request->allocationSize || request->allocationSize > INT64_MAX - mask) {
++      args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      return;
++   }
++   const uint64_t size = (request->allocationSize + mask) & ~mask;
++   int fd = hl_shared_fd(size);
++   if (fd < 0) {
++      vkr_log("shared memory allocation failed (%d)", fd);
++      args->ret = fd == -EMFILE || fd == -ENFILE ? VK_ERROR_TOO_MANY_OBJECTS
++                                                  : VK_ERROR_OUT_OF_HOST_MEMORY;
++      return;
++   }
++   void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++   if (ptr == MAP_FAILED) {
++      close(fd);
++      args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
++      return;
++   }
++
++   const VkImportMemoryHostPointerInfoEXT import = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++      .pNext = request->pNext,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++      .pHostPointer = ptr,
++   };
++   VkMemoryHostPointerPropertiesEXT props = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++   };
++   args->ret = vkGetMemoryHostPointerPropertiesEXT(dev->base.handle.device,
++                                                   import.handleType, ptr, &props);
++   if (args->ret == VK_SUCCESS && !(props.memoryTypeBits & (1u << request->memoryTypeIndex)))
++      args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   if (args->ret == VK_SUCCESS) {
++      VkMemoryAllocateInfo alloc = *request;
++      alloc.allocationSize = size;
++      alloc.pNext = &import;
++      args->pAllocateInfo = &alloc;
++      struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
++      args->pAllocateInfo = request;
++      if (mem) {
++         mem->device = dev;
++         mem->property_flags = flags;
++         mem->allocation_size = size;
++         mem->memory_type_index = request->memoryTypeIndex;
++         mem->host_ptr = ptr;
++         mem->host_fd = fd;
++         return;
++      }
++   }
++   vkr_log("host page import failed (type %u, size %" PRIu64 ", result %d)",
++           request->memoryTypeIndex, size, args->ret);
++   munmap(ptr, size);
++   close(fd);
++}
++#endif
++
+ static bool
+ vkr_get_fd_info_from_resource_info(struct vkr_context *ctx,
+                                    const VkImportMemoryResourceInfoMESA *res_info,
+@@ -155,6 +225,21 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       return;
+    }
+ 
++   const uint32_t property_flags =
++      physical_dev->memory_properties.memoryTypes[mem_type_index].propertyFlags;
++#ifdef __APPLE__
++   if (property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
++      /* vtest passes local shm, never a guest dma-buf or an opaque Vulkan fd. */
++      if (vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA) ||
++          vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO)) {
++         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         return;
++      }
++      vkr_allocate_shared_pages(ctx, dev, args, property_flags);
++      return;
++   }
++#endif
++
+    /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
+    VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
+    VkImportMemoryResourceInfoMESA *res_info = NULL;
+@@ -181,8 +266,6 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+     * Skip forcing external if a valid VkImportMemoryResourceInfoMESA is provided, since
+     * the mapping will be directly set up from the existing virgl resource.
+     */
+-   const uint32_t property_flags =
+-      physical_dev->memory_properties.memoryTypes[mem_type_index].propertyFlags;
+    uint32_t valid_fd_types = 0;
+    void *gbm_bo = NULL;
+    VkExportMemoryAllocateInfo local_export_info;
+@@ -267,14 +350,10 @@ vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
+    if (!mem)
+       return;
+ 
+-#ifdef __APPLE__
+-   if (mem->exported) {
+-      vkUnmapMemory(mem->device->base.handle.device, mem->base.handle.device_memory);
+-   }
+-#endif
+-
++   /* Vulkan owns the imported pointer until vkFreeMemory returns. */
++   vkr_device_memory_destroy_driver_handle(dispatch->data, args);
+    vkr_device_memory_release(mem);
+-   vkr_device_memory_destroy_and_remove(dispatch->data, args);
++   vkr_device_remove_object(dispatch->data, mem->device, &mem->base);
+ }
+ 
+ static void
+@@ -368,6 +447,13 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
+ void
+ vkr_device_memory_release(struct vkr_device_memory *mem)
+ {
++#ifdef __APPLE__
++   if (mem->host_ptr) {
++      munmap(mem->host_ptr, mem->allocation_size);
++      if (mem->host_fd >= 0)
++         close(mem->host_fd);
++   }
++#endif
+    if (mem->gbm_bo)
+       vkr_gbm_bo_destroy(mem->gbm_bo);
+ }
+@@ -434,28 +520,20 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+       vulkan_info.memory_type_index = mem->memory_type_index;
+    } else {
+ #ifdef __APPLE__
+-      void *ptr;
+-      if (vkMapMemory(mem->device->base.handle.device, mem->base.handle.device_memory,
+-                      0, mem->allocation_size, 0, &ptr) != VK_SUCCESS) {
+-         vkr_log("vkMapMemory failed");
++      if (!mem->host_ptr || mem->host_fd < 0 || !blob_size ||
++          blob_size > mem->allocation_size) {
++         vkr_log("invalid shared memory export (blob %" PRIu64 ", allocation %" PRIu64 ")",
++                 blob_size, mem->allocation_size);
+          return false;
+       }
+ 
+-      fd_type = VIRGL_RESOURCE_OPAQUE_HANDLE;
+-      handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+-      vulkan_info.allocation_size = mem->allocation_size;
+-      vulkan_info.memory_type_index = mem->memory_type_index;
+-
+-      mem->exported = true;
+-
+       *out_blob = (struct virgl_context_blob){
+-         .type = fd_type,
+-         .u.fd = -1,
+-         .map_ptr = (uint64_t) ptr,
++         .type = VIRGL_RESOURCE_FD_SHM,
++         .u.fd = mem->host_fd,
+          .map_info = map_info,
+-         .vulkan_info = vulkan_info,
+       };
+-
++      mem->host_fd = -1;
++      mem->exported = true;
+       return true;
+ #else
+       vkr_log("mem is not exportable");
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -23,6 +23,11 @@ struct vkr_device_memory {
+    uint64_t allocation_size;
+    uint32_t memory_type_index;
+ 
++#ifdef __APPLE__
++   /* The mapping outlives the fd when ownership passes to a vtest blob. */
++   void *host_ptr;
++   int host_fd;
++#endif
+    bool exported;
+ };
+ VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, VkDeviceMemory)
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -11,6 +11,10 @@
+ #include "vkr_device.h"
+ #include "vkr_instance.h"
+ 
++#ifdef __APPLE__
++#include <unistd.h>
++#endif
++
+ #ifdef ENABLE_MINIGBM_ALLOCATION
+ #include <gbm.h>
+ #ifdef MINIGBM
+@@ -195,6 +199,36 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
+       physical_dev->gbm_device = vkr_physical_device_get_gbm_device();
+ }
+ 
++#ifdef __APPLE__
++static bool
++vkr_can_import_shared_pages(VkPhysicalDevice handle)
++{
++   VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
++   };
++   VkPhysicalDeviceProperties2 props = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
++      .pNext = &host,
++   };
++   vkGetPhysicalDeviceProperties2(handle, &props);
++   if (!host.minImportedHostPointerAlignment ||
++       getpagesize() % host.minImportedHostPointerAlignment)
++      return false;
++
++   const VkPhysicalDeviceExternalBufferInfo info = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
++      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++   };
++   VkExternalBufferProperties buffer = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
++   };
++   vkGetPhysicalDeviceExternalBufferProperties(handle, &info, &buffer);
++   return buffer.externalMemoryProperties.externalMemoryFeatures &
++          VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++}
++#endif
++
+ static void
+ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev,
+                                     struct vkr_instance *instance)
+@@ -221,6 +255,13 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev,
+    for (uint32_t i = 0; i < count; i++) {
+       VkExtensionProperties *props = &exts[i];
+ 
++#ifdef __APPLE__
++      if (!strcmp(props->extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
++         /* Only the renderer can import a pointer in this address space. */
++         physical_dev->EXT_external_memory_host = vkr_can_import_shared_pages(handle);
++         continue;
++      }
++#endif
+       if (!strcmp(props->extensionName, "VK_KHR_external_memory_fd"))
+          physical_dev->KHR_external_memory_fd = true;
+       else if (!strcmp(props->extensionName, "VK_EXT_external_memory_dma_buf"))
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -23,6 +23,9 @@ struct vkr_physical_device {
+ 
+    bool KHR_external_memory_fd;
+    bool EXT_external_memory_dma_buf;
++#ifdef __APPLE__
++   bool EXT_external_memory_host;
++#endif
+ 
+    bool KHR_external_fence_fd;
+    bool KHR_external_semaphore_fd;

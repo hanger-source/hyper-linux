@@ -1,0 +1,328 @@
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -43,6 +43,12 @@
+ #ifdef HAVE_EVENTFD_H
+ #include <sys/eventfd.h>
+ #endif
++#ifdef __APPLE__
++#include <stdatomic.h>
++#include <sys/event.h>
++#undef LIST_ENTRY /* sys/queue.h conflicts with Mesa util/list.h */
++#include "virglrenderer_hw.h"
++#endif
+ 
+ #include "vtest.h"
+ #include "vtest_shm.h"
+@@ -78,6 +84,10 @@
+ 
+ struct vtest_timeline {
+    struct list_head submits;
++#ifdef __APPLE__
++   int kq;
++   _Atomic(struct vtest_timeline_submit *) retired;
++#endif
+ };
+ 
+ struct vtest_timeline_submit {
+@@ -94,6 +104,9 @@
+    struct list_head head;
+ 
+    int fd;
++#ifdef __APPLE__
++   int notify_fd;
++#endif
+ 
+    uint32_t flags;
+    uint64_t valid_before;
+@@ -123,6 +136,9 @@
+    struct util_hash_table *sync_table;
+ 
+    struct vtest_timeline timelines[VTEST_MAX_TIMELINE_COUNT];
++#ifdef __APPLE__
++   int kq;
++#endif
+ 
+    struct list_head sync_waits;
+ };
+@@ -174,6 +190,25 @@
+                                       uint64_t fence_id)
+ {
+    struct vtest_timeline_submit *submit = (void*)(uintptr_t)fence_id;
++#ifdef __APPLE__
++   struct vtest_timeline *timeline = submit->timeline;
++   const int kq = timeline->kq;
++   if (kq >= 0) {
++      /* CPU fences may retire inside create_fence; GPU fences retire on
++       * the queue worker. Only the vtest thread may walk the submit list.
++       * Fences on the same ring retire in order, so one wakeup suffices. */
++      atomic_store_explicit(&timeline->retired, submit, memory_order_release);
++      struct kevent change;
++      EV_SET(&change, ring_idx, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
++      int ret;
++      do {
++         ret = kevent(kq, &change, 1, NULL, 0, NULL);
++      } while (ret < 0 && errno == EINTR);
++      if (ret < 0)
++         perror("vtest: failed to notify fence retirement");
++      return;
++   }
++#endif
+    vtest_signal_timeline(submit->timeline, submit);
+ }
+ 
+@@ -295,7 +330,12 @@
+       if (wait->syncs[i])
+          vtest_unref_sync(wait->syncs[i]);
+    }
+-   close(wait->fd);
++#ifdef __APPLE__
++   if (wait->notify_fd >= 0)
++      close(wait->notify_fd);
++#endif
++   if (wait->fd >= 0)
++      close(wait->fd);
+    free(wait);
+ }
+ 
+@@ -554,6 +594,13 @@
+    ctx->protocol_version = 0;
+    ctx->capset_id = 0;
+    ctx->context_initialized = false;
++#ifdef __APPLE__
++   ctx->kq = -1;
++   for (unsigned i = 0; i < VTEST_MAX_TIMELINE_COUNT; i++) {
++      ctx->timelines[i].kq = -1;
++      atomic_init(&ctx->timelines[i].retired, NULL);
++   }
++#endif
+ 
+    return ctx;
+ }
+@@ -631,6 +678,22 @@
+                                           ctx->debug_name);
+    }
+    ctx->context_initialized = (ret == 0);
++#ifdef __APPLE__
++   if (!ret && ctx->capset_id == VIRGL_RENDERER_CAPSET_VENUS) {
++      ctx->kq = kqueue();
++      if (ctx->kq < 0 || fcntl(ctx->kq, F_SETFD, FD_CLOEXEC) < 0)
++         return -errno;
++      if (ctx->kq >= FD_SETSIZE)
++         return -EMFILE; /* vtest_server uses select */
++      struct kevent events[VTEST_MAX_TIMELINE_COUNT];
++      for (unsigned i = 0; i < VTEST_MAX_TIMELINE_COUNT; i++) {
++         ctx->timelines[i].kq = ctx->kq;
++         EV_SET(&events[i], i, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
++      }
++      if (kevent(ctx->kq, events, VTEST_MAX_TIMELINE_COUNT, NULL, 0, NULL) < 0)
++         return -errno;
++   }
++#endif
+ 
+    return ret;
+ }
+@@ -645,6 +708,15 @@
+    }
+    list_del(&ctx->head);
+ 
++#ifdef __APPLE__
++   if (ctx->kq >= 0) {
++      /* Joining the renderer's queue workers may itself retire fences. */
++      virgl_renderer_context_destroy(ctx->ctx_id);
++      ctx->context_initialized = false;
++      close(ctx->kq);
++      ctx->kq = -1;
++   }
++#endif
+    for (i = 0; i < VTEST_MAX_TIMELINE_COUNT; i++) {
+       struct vtest_timeline *timeline = &ctx->timelines[i];
+       struct vtest_timeline_submit *submit, *submit_tmp;
+@@ -670,11 +742,43 @@
+ 
+ void vtest_poll_context(struct vtest_context *ctx)
+ {
++#ifdef __APPLE__
++   if (ctx->kq >= 0) {
++      const struct timespec now = {0};
++      struct kevent event;
++      /* Consume one event at a time: signaling a timeline may close
++       * another queued wait socket, removing its filter and userdata. */
++      for (;;) {
++         int ret = kevent(ctx->kq, NULL, 0, &event, 1, &now);
++         if (ret < 0 && errno == EINTR)
++            continue;
++         if (ret <= 0)
++            break;
++         if (event.filter == EVFILT_USER) {
++            struct vtest_timeline *timeline = &ctx->timelines[event.ident];
++            struct vtest_timeline_submit *last =
++               atomic_exchange_explicit(&timeline->retired, NULL, memory_order_acquire);
++            if (last)
++               vtest_signal_timeline(timeline, last);
++         } else if (event.filter == EVFILT_READ && (event.flags & EV_EOF)) {
++            /* The client timed out or cancelled its wait. */
++            struct vtest_sync_wait *wait = event.udata;
++            list_del(&wait->head);
++            vtest_free_sync_wait(wait);
++         }
++      }
++      return;
++   }
++#endif
+    virgl_renderer_context_poll(ctx->ctx_id);
+ }
+ 
+ int vtest_get_context_poll_fd(struct vtest_context *ctx)
+ {
++#ifdef __APPLE__
++   if (ctx->kq >= 0)
++      return ctx->kq;
++#endif
+    return virgl_renderer_context_get_poll_fd(ctx->ctx_id);
+ }
+ 
+@@ -779,8 +883,9 @@
+    switch (param) {
+    case VCMD_PARAM_MAX_TIMELINE_COUNT:
+       resp[0] = true;
+-      /* TODO until we have a timerfd */
+-#ifdef HAVE_EVENTFD_H
++#ifdef __APPLE__
++      resp[1] = (renderer.ctx_flags & VIRGL_RENDERER_VENUS) ? VTEST_MAX_TIMELINE_COUNT : 0;
++#elif defined(HAVE_EVENTFD_H)
+       if (!getenv("VIRGL_DISABLE_MT"))
+          resp[1] = VTEST_MAX_TIMELINE_COUNT;
+       else
+@@ -1672,16 +1777,26 @@
+    return ns + ns_per_ms * offset_ms;
+ }
+ 
+-static inline void write_ready(int fd)
+-{
++static inline void write_ready(struct vtest_sync_wait *wait)
++{
++#ifdef __APPLE__
++   const uint64_t val = 1;
++   ssize_t ret;
++   do {
++      ret = send(wait->notify_fd, &val, sizeof(val), MSG_NOSIGNAL);
++   } while (ret < 0 && errno == EINTR);
++   if (ret < 0 && errno != EPIPE && errno != ECONNRESET)
++      perror("vtest: failed to signal wait");
++#else
+ #ifdef __GNUC__
+ #  pragma GCC diagnostic push
+ #  pragma GCC diagnostic ignored "-Wunused-result"
+ #endif
+    static const uint64_t val = 1;
+-   write(fd, &val, sizeof(val));
++   write(wait->fd, &val, sizeof(val));
+ #ifdef __GNUC__
+ #  pragma GCC diagnostic pop
++#endif
+ #endif
+ }
+ 
+@@ -1706,12 +1821,19 @@
+          bool is_ready = false;
+          uint32_t i;
+ 
++#ifdef __APPLE__
++         /* Closing the writer would appear readable to poll(). Retain it
++          * until the peer closes, including for unsuccessful zero waits. */
++         if (wait->valid_before <= now)
++            continue;
++#else
+          /* garbage collect */
+          if (wait->valid_before < now) {
+             list_del(&wait->head);
+             vtest_free_sync_wait(wait);
+             continue;
+          }
++#endif
+ 
+          for (i = 0; i < wait->count; i++) {
+             if (wait->syncs[i] != sync || wait->values[i] > value)
+@@ -1730,7 +1852,7 @@
+ 
+          if (is_ready) {
+             list_del(&wait->head);
+-            write_ready(wait->fd);
++            write_ready(wait);
+             vtest_free_sync_wait(wait);
+          }
+       }
+@@ -1891,14 +2013,34 @@
+ {
+    uint32_t i;
+ 
+-#ifdef HAVE_EVENTFD_H
++#ifdef __APPLE__
++   int pair[2];
++   wait->count = 0;
++   wait->fd = wait->notify_fd = -1;
++   if (ctx->kq < 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) {
++      int ret = ctx->kq < 0 ? -ENODEV : -errno;
++      free(wait);
++      return ret;
++   }
++   wait->fd = pair[0];
++   wait->notify_fd = pair[1];
++   if (fcntl(wait->fd, F_SETFD, FD_CLOEXEC) < 0 ||
++       fcntl(wait->notify_fd, F_SETFD, FD_CLOEXEC) < 0 ||
++       fcntl(wait->fd, F_SETFL, O_NONBLOCK) < 0) {
++      int ret = -errno;
++      vtest_free_sync_wait(wait);
++      return ret;
++   }
++#elif defined(HAVE_EVENTFD_H)
+    wait->fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+ #else
+    /* TODO pipe */
+    wait->fd = -1;
+ #endif
+-   if (wait->fd < 0)
++   if (wait->fd < 0) {
++      free(wait);
+       return -ENODEV;
++   }
+ 
+    wait->flags = flags;
+    wait->valid_before = vtest_gettime(timeout);
+@@ -1986,8 +2128,19 @@
+       is_ready = true;
+ 
+    if (is_ready) {
+-      write_ready(wait->fd);
+-   }
++      write_ready(wait);
++   }
++#ifdef __APPLE__
++   else {
++      struct kevent event;
++      EV_SET(&event, wait->notify_fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, wait);
++      if (kevent(ctx->kq, &event, 1, NULL, 0, NULL) < 0) {
++         ret = -errno;
++         vtest_free_sync_wait(wait);
++         return ret;
++      }
++   }
++#endif
+ 
+    resp_buf[VTEST_CMD_LEN] = 0;
+    resp_buf[VTEST_CMD_ID] = VCMD_SYNC_WAIT;
+@@ -1995,7 +2148,14 @@
+    if (ret >= 0)
+       ret = vtest_send_fd(ctx->out_fd, wait->fd);
+ 
++#ifdef __APPLE__
++   /* Keep only the signaling end, so kqueue can see the client's close. */
++   close(wait->fd);
++   wait->fd = -1;
++   if (ret || is_ready)
++#else
+    if (ret || is_ready || !timeout)
++#endif
+       vtest_free_sync_wait(wait);
+    else
+       list_addtail(&wait->head, &ctx->sync_waits);
