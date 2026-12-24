@@ -51,6 +51,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/file.h>           /* flock() */
+#include <sys/mman.h>           /* madvise() */
 #include <dirent.h>
 #include <time.h>
 #include <pthread.h>
@@ -853,6 +854,25 @@ static int64_t sys_mmap_high_va(guest_t *g, uint64_t va, uint64_t length,
     return (int64_t)va;
 }
 
+static int64_t discard_private_ram(const guest_t *g, void *bytes, size_t size);
+
+/* A new anonymous VMA must read as zero even when it starts PROT_NONE:
+ * mprotect() revalidates page-table entries but never refills pages, so
+ * whatever the previous mapping left behind would become readable again.
+ * Release the host pages instead of writing zeros, which keeps a large
+ * reservation sparse. Returns 0, or a Linux errno when the range can be
+ * neither released nor cleared. */
+static int64_t fresh_anonymous_pages(const guest_t *g, void *bytes, size_t size) {
+    if (g->shm_fd >= 0) return discard_private_ram(g, bytes, size);
+    /* MAP_ANON backing: the kernel zero-fills on the next access. */
+    if (madvise(bytes, size, MADV_DONTNEED) == 0) return 0;
+    if (size <= BLOCK_2MB) {
+        memset(bytes, 0, size);
+        return 0;
+    }
+    return linux_errno();
+}
+
 static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
                         int prot, int flags, int fd, int64_t offset) {
     int is_anon = (flags & LINUX_MAP_ANONYMOUS) != 0;
@@ -1024,6 +1044,15 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
                 if (nr < 0) return linux_errno();
             }
         } else {
+            /* MAP_FIXED installs a new VMA even when it is PROT_NONE. A
+             * later mprotect() only revalidates the page-table entries, so
+             * the bytes of the replaced mapping would become readable
+             * again. Start the new anonymous VMA from fresh pages. */
+            if (is_anon) {
+                int64_t status = fresh_anonymous_pages(g,
+                    (uint8_t *)g->host_base + result_off, (size_t)length);
+                if (status < 0) return status;
+            }
             /* PROT_NONE with MAP_FIXED: invalidate existing page table
              * entries so the region becomes truly inaccessible. Without
              * this, stale PTEs from initial page table setup (e.g., ELF
@@ -1149,6 +1178,14 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
 
         /* Zero the mapped region */
         memset((uint8_t *)g->host_base + result_off, 0, length);
+    } else if (is_prot_none && !is_fixed && is_anon) {
+        /* The gap can still hold bytes from an earlier mapping: munmap
+         * leaves a range that was PROT_NONE at the time untouched. The
+         * reservation must read as zero once mprotect() makes it
+         * accessible, exactly like a freshly faulted anonymous page. */
+        int64_t status = fresh_anonymous_pages(g,
+            (uint8_t *)g->host_base + result_off, (size_t)length);
+        if (status < 0) return status;
     }
 
     /* For file-backed mmap, read file contents into the region.
