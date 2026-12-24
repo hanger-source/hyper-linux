@@ -99,6 +99,12 @@ static void check_large_replacement(void) {
     for (int pass = 0; pass < 3; ++pass) {
         i64 step = pass ? 1 : 128 * PAGE;
         for (i64 i = 0; i < size; i += step) p[i] = 61;
+        if (pass == 2) {
+            CHECK(call(226, P(p), 2 * PAGE, 0, 0, 0, 0) == 0 &&
+                  call(226, P(p + 3 * PAGE), PAGE, 0, 0, 0, 0) == 0 &&
+                  call(226, P(p + size - PAGE), PAGE, 0, 0, 0, 0) == 0,
+                  "guard pages failed");
+        }
         CHECK(call(222, P(p), size, 0, MAP_PRIVATE_ANON | MAP_FIXED, -1, 0) == P(p),
               "large replacement failed");
         CHECK(call(226, P(p), size, PROT_RW, 0, 0, 0) == 0,

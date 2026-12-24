@@ -858,17 +858,25 @@ static int64_t discard_private_ram(const guest_t *g, void *bytes, size_t size);
 
 /* A fixed anonymous replacement can decommit a scratch buffer between
  * consecutive frames. Punching a hole in the backing file then faulting
- * every page back in is expensive. Only clear a bounded, already resident
- * private mapping in place. Keep reservations and cold ranges sparse.
+ * every page back in is expensive. Only clear a bounded, predominantly
+ * resident private buffer in place. Keep cold reservations sparse.
  * Residency is just a cost hint: both paths clear every guest byte. */
 static int resident_private_buffer(const guest_t *g, uint64_t off, size_t size) {
     if (g->shm_fd < 0 || size < BLOCK_2MB || size > 8 * BLOCK_2MB)
         return 0;
     const guest_region_t *r = guest_region_find(g, off);
-    if (!r || r->end < off + size || r->display_va ||
-        !(r->prot & LINUX_PROT_WRITE) ||
-        r->flags != (LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS))
-        return 0;
+    /* Allocators often place a writable payload and metadata between
+     * PROT_NONE guards. Check the whole span before removing those VMAs. */
+    if (!r) return 0;
+    int writable = 0;
+    for (uint64_t pos = off; pos < off + size; r++) {
+        if (r >= g->regions + g->nregions || r->start > pos || r->display_va ||
+            r->flags != (LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS))
+            return 0;
+        writable |= r->prot & LINUX_PROT_WRITE;
+        pos = r->end;
+    }
+    if (!writable) return 0;
     const size_t page = (size_t)getpagesize();
     const size_t start = off & ~(page - 1);
     const size_t pages = (off + size - start + page - 1) / page;
@@ -876,8 +884,11 @@ static int resident_private_buffer(const guest_t *g, uint64_t off, size_t size) 
     if (pages > sizeof(state) ||
         mincore((uint8_t *)g->host_base + start, pages * page, state))
         return 0;
+    /* Allow alignment and unused tail pages, but don't materialize more
+     * than one quarter of a buffer solely to zero it. */
+    size_t cold = 0;
     for (size_t i = 0; i < pages; i++)
-        if (!(state[i] & MINCORE_INCORE)) return 0;
+        if (!(state[i] & MINCORE_INCORE) && ++cold > pages / 4) return 0;
     return 1;
 }
 
