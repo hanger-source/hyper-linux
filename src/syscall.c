@@ -1,4 +1,4 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* syscall.c — Linux aarch64 syscall dispatch and core infrastructure for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -1975,11 +1975,11 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
     case SYS_getrlimit:
         /* getrlimit(resource, rlim) — on LP64, struct rlimit == rlimit64.
          * Delegate to prlimit64 with pid=0 (self) and new_limit=0 (query). */
-        result = sys_prlimit64(g, 0, (int)x0, 0, x1);
+        result = x1 ? sys_prlimit64(g, 0, (int)x0, 0, x1) : -LINUX_EFAULT;
         break;
     case SYS_setrlimit:
         /* setrlimit(resource, rlim) — on LP64, struct rlimit == rlimit64. */
-        result = sys_prlimit64(g, 0, (int)x0, x1, 0);
+        result = x1 ? sys_prlimit64(g, 0, (int)x0, x1, 0) : -LINUX_EFAULT;
         break;
 
     /* ---- Batch 3: I/O optimization + sync ---- */

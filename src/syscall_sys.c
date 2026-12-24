@@ -1,4 +1,4 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* syscall_sys.c — System info and identity syscall handlers for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -340,8 +340,11 @@ int64_t sys_prlimit64(guest_t *g, int pid, int resource,
     /* Set new limits if requested */
     if (new_gva != 0) {
         linux_rlimit64_t new_lim;
-        if (guest_read(g, new_gva, &new_lim, sizeof(new_lim)) < 0)
-            return -LINUX_EFAULT;
+        pthread_mutex_lock(&mmap_lock);
+        int ok = guest_access_ok(g, new_gva, sizeof(new_lim), LINUX_PROT_READ) &&
+                 guest_read(g, new_gva, &new_lim, sizeof(new_lim)) == 0;
+        pthread_mutex_unlock(&mmap_lock);
+        if (!ok) return -LINUX_EFAULT;
 
         /* Translate Linux RLIM_INFINITY (UINT64_MAX) back to macOS
          * RLIM_INFINITY (0x7FFFFFFFFFFFFFFF) for setrlimit. */
@@ -356,8 +359,11 @@ int64_t sys_prlimit64(guest_t *g, int pid, int resource,
 
     /* Write old limits to guest after set (so guest sees pre-set values) */
     if (old_gva != 0) {
-        if (guest_write(g, old_gva, &old_lim, sizeof(old_lim)) < 0)
-            return -LINUX_EFAULT;
+        pthread_mutex_lock(&mmap_lock);
+        int ok = guest_access_ok(g, old_gva, sizeof(old_lim), LINUX_PROT_WRITE) &&
+                 guest_write(g, old_gva, &old_lim, sizeof(old_lim)) == 0;
+        pthread_mutex_unlock(&mmap_lock);
+        if (!ok) return -LINUX_EFAULT;
     }
 
     return 0;

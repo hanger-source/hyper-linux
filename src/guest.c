@@ -1,4 +1,4 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* guest.c — Guest memory management for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -644,10 +644,12 @@ void guest_destroy(guest_t *g) {
     g->naliases = 0;
 }
 
+static int desc_to_perms(uint64_t desc);
+
 /* Walk guest page tables to translate VA → GPA (offset in host_base).
  * Returns the byte-level GPA or UINT64_MAX if unmapped.
  * Handles L2 block descriptors (2MB) and L3 page descriptors (4KB). */
-static uint64_t guest_walk_pt(const guest_t *g, uint64_t va) {
+static uint64_t guest_walk_pt(const guest_t *g, uint64_t va, int *perms) {
     uint64_t base = g->ipa_base;
 
     /* L0 table (each entry covers 512GB) */
@@ -679,11 +681,13 @@ static uint64_t guest_walk_pt(const guest_t *g, uint64_t va) {
         unsigned l3_idx = (unsigned)((va / PAGE_SIZE) % 512);
         if (!(l3[l3_idx] & PT_VALID))
             return UINT64_MAX;
+        if (perms) *perms = desc_to_perms(l3[l3_idx]);
         uint64_t page_ipa = l3[l3_idx] & 0xFFFFFFFFF000ULL;
         return (page_ipa - base) + (va & (PAGE_SIZE - 1));
     }
 
     /* Block descriptor: output IPA in bits[47:21] */
+    if (perms) *perms = desc_to_perms(l2[l2_idx]);
     uint64_t block_ipa = l2[l2_idx] & 0xFFFFFFE00000ULL;
     return (block_ipa - base) + (va & (BLOCK_2MB - 1));
 }
@@ -747,7 +751,7 @@ static void *gva_resolve(const guest_t *g, uint64_t gva, uint64_t *avail) {
      * This correctly handles non-identity mappings where multiple mmap
      * calls share 2MB page table blocks — each VA resolves to whatever
      * GPA the page table actually maps it to. */
-    uint64_t gpa = guest_walk_pt(g, gva);
+    uint64_t gpa = guest_walk_pt(g, gva, NULL);
     if (gpa != UINT64_MAX) {
         /* Within a 2MB block, GPAs are always contiguous (guest_split_block
          * and guest_update_perms preserve contiguity). Report remaining
@@ -773,6 +777,32 @@ void *guest_ptr(const guest_t *g, uint64_t gva) {
 
 void *guest_ptr_avail(const guest_t *g, uint64_t gva, uint64_t *avail) {
     return gva_resolve(g, gva, avail);
+}
+
+int guest_access_ok(const guest_t *g, uint64_t addr, size_t len, int prot) {
+    if (addr > GUEST_USER_VA_MAX || len > GUEST_USER_VA_MAX + 1 - addr)
+        return 0;
+    uint64_t end = addr + len;
+    while (addr < end) {
+        if (addr < g->guest_size) {
+            /* Identity mappings have preallocated host RAM and can retain
+             * coarse RW translations even after munmap. Check the VMA. */
+            const guest_region_t *r = guest_region_find(g, addr);
+            if (!r || r->display_va || (r->prot & prot) != prot) return 0;
+            addr = r->end;
+        } else {
+            /* High VA mprotect changes individual translations, not the
+             * protection of the entire backing block in the region table. */
+            int perms;
+            uint64_t gpa = guest_walk_pt(g, addr, &perms);
+            if (gpa == UINT64_MAX || (perms & prot) != prot) return 0;
+            const guest_region_t *r = guest_region_find(g, gpa);
+            if (!r) r = guest_region_find(g, addr);
+            if (!r || (r->display_end && addr >= r->display_end)) return 0;
+            addr = (addr & ~(PAGE_SIZE - 1)) + PAGE_SIZE;
+        }
+    }
+    return 1;
 }
 
 int guest_read(const guest_t *g, uint64_t gva, void *dst, size_t len) {

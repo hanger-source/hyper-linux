@@ -1,4 +1,4 @@
-/* Modified by hanger-source on 2026-12-23 for Linux App on HL. */
+/* Modified by hanger-source on 2026-12-24 for Linux App on HL. */
 /* guest.h — Guest memory management for hl
  *
  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
@@ -311,6 +311,10 @@ void guest_set_extra_resolve(guest_extra_resolve_fn fn);
 /* Bounds-checked copy from guest memory to host buffer.
  * Returns 0 on success, -1 if out of bounds. */
 int guest_read(const guest_t *g, uint64_t gva, void *dst, size_t len);
+
+/* Check Linux user buffer permissions (LINUX_PROT_READ or LINUX_PROT_WRITE).
+ * Hold mmap_lock through both the check and the corresponding copy. */
+int guest_access_ok(const guest_t *g, uint64_t addr, size_t len, int prot);
 
 /* Bounds-checked copy from host buffer into guest memory.
  * Returns 0 on success, -1 if out of bounds. */
