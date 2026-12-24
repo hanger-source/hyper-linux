@@ -115,11 +115,38 @@ static void check_large_replacement(void) {
     CHECK(call(215, base, span, 0, 0, 0, 0) == 0, "large unmap failed");
 }
 
+/* A live payload followed by an untouched reservation. The Linux mapping
+ * starts and ends inside Darwin pages. Both edges share a page with an
+ * unrelated writable mapping, and the tail itself has old contents. */
+static void check_partial_replacement(void) {
+    const i64 size = 8 * 1024 * 1024;
+    const i64 span = size + 6 * PAGE;
+    const i64 used = 5 * 1024 * 1024 + PAGE;
+    i64 base = call(222, 0, span, 0, MAP_PRIVATE_ANON, -1, 0);
+    CHECK(base > 0, "partial mapping failed");
+    i64 addr = ((base + 4 * PAGE - 1) & -(4 * PAGE)) + PAGE;
+    volatile unsigned char *p = (void *)addr;
+    CHECK(call(226, addr - PAGE, used + PAGE, PROT_RW, 0, 0, 0) == 0 &&
+          call(226, addr + size - PAGE, 2 * PAGE, PROT_RW, 0, 0, 0) == 0,
+          "partial commit failed");
+    p[-1] = 29;
+    p[size] = 71;
+    for (i64 i = 0; i < used; i++) p[i] = 37;
+    p[size - 1] = 43;
+    CHECK(call(222, addr, size, 0, MAP_PRIVATE_ANON | MAP_FIXED, -1, 0) == addr,
+          "partial replacement failed");
+    CHECK(call(226, addr, size, PROT_RW, 0, 0, 0) == 0, "partial recommit failed");
+    CHECK(p[-1] == 29 && p[size] == 71, "partial replacement damaged neighbours");
+    CHECK(equal(p, size, 0), "partial replacement retained old bytes");
+    CHECK(call(215, base, span, 0, 0, 0, 0) == 0, "partial unmap failed");
+}
+
 void _start(void);
 void _start(void) {
     check_fixed_replacement();
     check_reservation_reuse();
     check_large_replacement();
+    check_partial_replacement();
     const char result[] = "anonymous replacement and reservation start from zero pages\n";
     call(64, 1, P(result), sizeof(result) - 1, 0, 0, 0);
     call(94, 0, 0, 0, 0, 0, 0);

@@ -854,14 +854,15 @@ static int64_t sys_mmap_high_va(guest_t *g, uint64_t va, uint64_t length,
     return (int64_t)va;
 }
 
-static int64_t discard_private_ram(const guest_t *g, void *bytes, size_t size);
+static int64_t discard_private_ram(const guest_t *g, void *bytes, size_t size,
+                                   size_t clear_prefix);
 
 /* A fixed anonymous replacement can decommit a scratch buffer between
  * consecutive frames. Punching a hole in the backing file then faulting
  * every page back in is expensive. Only clear a bounded, predominantly
  * resident private buffer in place. Keep cold reservations sparse.
  * Residency is just a cost hint: both paths clear every guest byte. */
-static int resident_private_buffer(const guest_t *g, uint64_t off, size_t size) {
+static size_t resident_private_prefix(const guest_t *g, uint64_t off, size_t size) {
     if (g->shm_fd < 0 || size < BLOCK_2MB || size > 8 * BLOCK_2MB)
         return 0;
     const guest_region_t *r = guest_region_find(g, off);
@@ -884,12 +885,25 @@ static int resident_private_buffer(const guest_t *g, uint64_t off, size_t size) 
     if (pages > sizeof(state) ||
         mincore((uint8_t *)g->host_base + start, pages * page, state))
         return 0;
-    /* Allow alignment and unused tail pages, but don't materialize more
-     * than one quarter of a buffer solely to zero it. */
+    /* A large size class may contain a dense working set followed by a
+     * sparse tail. Discard the tail even when it isn't resident: mincore
+     * doesn't say whether nonresident pages still contain file data. */
     size_t cold = 0;
     for (size_t i = 0; i < pages; i++)
-        if (!(state[i] & MINCORE_INCORE) && ++cold > pages / 4) return 0;
-    return 1;
+        cold += !(state[i] & MINCORE_INCORE);
+    if (cold <= pages / 4) return size;
+    /* A partially covered final page may be resident solely because the
+     * following mapping is hot. It must be cleared separately anyway. */
+    size_t used = pages - !!((off + size) & (page - 1));
+    if (used < pages) cold -= !(state[used] & MINCORE_INCORE);
+    while (used && !(state[used - 1] & MINCORE_INCORE)) {
+        used--;
+        cold--;
+    }
+    if (!used || cold > used / 4) return 0;
+    size_t prefix = used * page - (off - start);
+    if (prefix < BLOCK_2MB) return 0;
+    return prefix;
 }
 
 /* A new anonymous VMA must read as zero even when it starts PROT_NONE:
@@ -898,8 +912,9 @@ static int resident_private_buffer(const guest_t *g, uint64_t off, size_t size) 
  * Release the host pages instead of writing zeros, which keeps a large
  * reservation sparse. Returns 0, or a Linux errno when the range can be
  * neither released nor cleared. */
-static int64_t fresh_anonymous_pages(const guest_t *g, void *bytes, size_t size) {
-    if (g->shm_fd >= 0) return discard_private_ram(g, bytes, size);
+static int64_t fresh_anonymous_pages(const guest_t *g, void *bytes, size_t size,
+                                     size_t clear_prefix) {
+    if (g->shm_fd >= 0) return discard_private_ram(g, bytes, size, clear_prefix);
     /* MAP_ANON backing: the kernel zero-fills on the next access. */
     if (madvise(bytes, size, MADV_DONTNEED) == 0) return 0;
     if (size <= BLOCK_2MB) {
@@ -1034,8 +1049,12 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
                                 is_anon ? 0 : (uint64_t)offset, is_anon);
         int shared_rc = hl_file_munmap(g, result_off, result_off + length);
         if (shared_rc < 0) return shared_rc;
-        int clear_resident = is_prot_none && is_anon &&
-            resident_private_buffer(g, result_off, (size_t)length);
+        if (is_prot_none && is_anon) {
+            size_t prefix = resident_private_prefix(g, result_off, (size_t)length);
+            int64_t status = fresh_anonymous_pages(g,
+                (uint8_t *)g->host_base + result_off, (size_t)length, prefix);
+            if (status < 0) return status;
+        }
         /* Remove any existing region coverage in the fixed range */
         guest_region_remove(g, result_off, result_off + length);
 
@@ -1082,17 +1101,6 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
                 if (nr < 0) return linux_errno();
             }
         } else {
-            /* MAP_FIXED installs a new VMA even when it is PROT_NONE. A
-             * later mprotect() only revalidates the page-table entries, so
-             * the bytes of the replaced mapping would become readable
-             * again. Start the new anonymous VMA from fresh pages. */
-            if (clear_resident) {
-                memset((uint8_t *)g->host_base + result_off, 0, (size_t)length);
-            } else if (is_anon) {
-                int64_t status = fresh_anonymous_pages(g,
-                    (uint8_t *)g->host_base + result_off, (size_t)length);
-                if (status < 0) return status;
-            }
             /* PROT_NONE with MAP_FIXED: invalidate existing page table
              * entries so the region becomes truly inaccessible. Without
              * this, stale PTEs from initial page table setup (e.g., ELF
@@ -1224,7 +1232,7 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
          * reservation must read as zero once mprotect() makes it
          * accessible, exactly like a freshly faulted anonymous page. */
         int64_t status = fresh_anonymous_pages(g,
-            (uint8_t *)g->host_base + result_off, (size_t)length);
+            (uint8_t *)g->host_base + result_off, (size_t)length, 0);
         if (status < 0) return status;
     }
 
@@ -1296,9 +1304,10 @@ static const guest_region_t *madvise_region(const guest_t *g, uint64_t address,
  * reservation would fault its entire size into RAM and into the guest
  * snapshot. Only discard blocks belonging to the current guest's private
  * RAM file. The caller has excluded shared and file-backed guest VMAs. */
-static int64_t discard_private_ram(const guest_t *g, void *bytes, size_t size) {
+static int64_t discard_private_ram(const guest_t *g, void *bytes, size_t size,
+                                   size_t clear_prefix) {
     uintptr_t offset = (uintptr_t)bytes - (uintptr_t)g->host_base;
-    if (size < BLOCK_2MB || g->shm_fd < 0 || offset >= g->guest_size ||
+    if (size == clear_prefix || size < BLOCK_2MB || g->shm_fd < 0 || offset >= g->guest_size ||
         size > g->guest_size - offset) {
         memset(bytes, 0, size);
         return 0;
@@ -1306,7 +1315,7 @@ static int64_t discard_private_ram(const guest_t *g, void *bytes, size_t size) {
     /* Linux protects 4 KiB ranges independently inside a Darwin page.
      * Keep the two partial host pages mapped, preserving both neighbours. */
     size_t mask = (size_t)getpagesize() - 1;
-    size_t head = -offset & mask;
+    size_t head = clear_prefix ? clear_prefix : (-offset & mask);
     size_t tail = (offset + size) & mask;
     if (guest_punch_backing(g, offset + head, size - head - tail) < 0)
         return linux_errno();
@@ -1348,7 +1357,7 @@ static int64_t sys_madvise(guest_t *g, uint64_t address, uint64_t length,
                 if (!bytes || !available) return -LINUX_ENOMEM;
                 uint64_t chunk = end - address;
                 if (chunk > available) chunk = available;
-                int64_t status = discard_private_ram(g, bytes, (size_t)chunk);
+                int64_t status = discard_private_ram(g, bytes, (size_t)chunk, 0);
                 if (status) return status;
                 address += chunk;
             }
