@@ -29,9 +29,13 @@ def build_icd(mesa, protocol, sysroot, work, output):
     sp.run(["meson", "setup", proto, protocol, "--prefix=/usr", "--libdir=lib"], check=True)
     sp.run(["ninja", "-C", proto, "vn_protocol_driver.h", "vn_protocol_renderer.h"], check=True)
     sp.run(["meson", "install", "-C", proto, "--no-rebuild", "--destdir", sysroot], check=True)
-    cross = work / "cross.ini"
-    cross.write_text((HERE / "cross.ini.in").read_text().replace("@SYSROOT@", str(sysroot)))
     target = work / "mesa"
+    # Ninja compiles Mesa with source paths relative to the build directory.
+    # Keep the maintainer's home directory out of __FILE__ diagnostics.
+    cross = work / "cross.ini"
+    cross.write_text((HERE / "cross.ini.in").read_text()
+                     .replace("@SYSROOT@", str(sysroot))
+                     .replace("@MESA_REL@", os.path.relpath(mesa, target)))
     sp.run(["meson", "setup", target, mesa, "--cross-file", cross, "--prefix=/usr",
             "--libdir=lib/aarch64-linux-gnu", "--wrap-mode=nofallback", "-Dplatforms=x11",
             "-Dvulkan-drivers=virtio", "-Dgallium-drivers=", "-Dglx=disabled", "-Degl=disabled",

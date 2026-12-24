@@ -1,7 +1,7 @@
 [constants]
 root = '@SYSROOT@'
 llvm = '/opt/homebrew/opt/llvm/bin/'
-base = ['--target=aarch64-linux-gnu','--sysroot='+root,'--gcc-toolchain='+root+'/usr','-Wno-unused-command-line-argument']
+base = ['--target=aarch64-linux-gnu','--sysroot='+root,'--gcc-toolchain='+root+'/usr','-Wno-unused-command-line-argument','-ffile-prefix-map=@MESA_REL@=mesa']
 [binaries]
 c = [llvm+'clang'] + base
 cpp = [llvm+'clang++'] + base
