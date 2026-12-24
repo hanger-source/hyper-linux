@@ -520,3 +520,43 @@
  }
  
  static void
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -5,4 +5,5 @@
+
+ #include "vkr_command_buffer.h"
++#include <unistd.h>
+
+ #include "vkr_command_buffer_gen.h"
+@@ -344,8 +345,23 @@
+ }
+
++/* These are recorded copy regions, not completed display frames. */
+ static void
++hl_report_image_transfer(VkExtent3D extent)
++{
++   static atomic_ulong regions;
++   if (!getenv("HL_VENUS_STATS"))
++      return;
++   unsigned long n = atomic_fetch_add(&regions, 1) + 1;
++   if (!(n & (n - 1)))
++      fprintf(stderr, "Vulkan %d image-to-buffer %lu %u %u\n",
++              getpid(), n, extent.width, extent.height);
++}
++
++static void
+ vkr_dispatch_vkCmdCopyImageToBuffer(UNUSED struct vn_dispatch_context *dispatch,
+                                     struct vn_command_vkCmdCopyImageToBuffer *args)
+ {
++   for (uint32_t i = 0; i < args->regionCount; i++)
++      hl_report_image_transfer(args->pRegions[i].imageExtent);
+    VKR_CMD_CALL(CmdCopyImageToBuffer, args, args->srcImage, args->srcImageLayout,
+                 args->dstBuffer, args->regionCount, args->pRegions);
+@@ -356,4 +372,7 @@
+                                      struct vn_command_vkCmdCopyImageToBuffer2 *args)
+ {
++   const VkCopyImageToBufferInfo2 *info = args->pCopyImageToBufferInfo;
++   for (uint32_t i = 0; i < info->regionCount; i++)
++      hl_report_image_transfer(info->pRegions[i].imageExtent);
+    VKR_CMD_CALL(CmdCopyImageToBuffer2, args, args->pCopyImageToBufferInfo);
+ }
