@@ -1097,6 +1097,47 @@ int64_t sys_accept4(guest_t *g, int fd, uint64_t addr_gva,
     return do_accept(g, fd, addr_gva, addrlen_gva, nonblock, cloexec);
 }
 
+/* XPutImage can send a full framebuffer. Darwin's small local-stream
+ * buffer otherwise makes both processes wake up for every 8 KiB. Only
+ * tune display connections, leaving socketpairs and control IPC alone. */
+static void configure_x11_stream(int fd, int host_fd,
+                                 const uint8_t *addr, size_t len) {
+    static const char prefix[] = "/tmp/.X11-unix/X";
+    uint16_t family;
+    if (len < sizeof(family) + sizeof(prefix) || len > sizeof(family) + 108)
+        return;
+    memcpy(&family, addr, sizeof(family));
+    if (family != LINUX_AF_UNIX) return;
+
+    const uint8_t *path = addr + sizeof(family);
+    const uint8_t *end = addr + len;
+    if (*path == 0) path++;  /* Linux abstract X11 address */
+    if ((size_t)(end - path) < sizeof(prefix) ||
+        memcmp(path, prefix, sizeof(prefix) - 1) != 0)
+        return;
+    path += sizeof(prefix) - 1;
+    if (*path < '0' || *path > '9') return;
+    while (path < end && *path >= '0' && *path <= '9') path++;
+    if (path < end && *path != 0) return;
+
+    int type, capacity;
+    socklen_t size = sizeof(type);
+    if (getsockopt(host_fd, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_STREAM)
+        return;
+    syscall_stats_mark_x11_fd(fd);
+
+    /* One maximum-sized core X request, without shrinking a larger buffer.
+     * The connection has already succeeded, so a tuning failure cannot be
+     * reported as a failed connect. */
+    const int target = 256 * 1024;
+    size = sizeof(capacity);
+    if (getsockopt(host_fd, SOL_SOCKET, SO_SNDBUF, &capacity, &size) == 0 &&
+        capacity < target &&
+        setsockopt(host_fd, SOL_SOCKET, SO_SNDBUF, &target, sizeof(target)) < 0 &&
+        hl_verbose)
+        fprintf(stderr, "hl: X11 SO_SNDBUF: %s\n", strerror(errno));
+}
+
 int64_t sys_connect(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
     if (is_netlink(fd)) return hl_netlink_connect(g, fd, addr_gva, addrlen);
     int host_fd = fd_to_host(fd);
@@ -1157,35 +1198,7 @@ int64_t sys_connect(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
     if (connected < 0)
         return linux_errno();
 connect_ok:
-
-    /* Tag X11 display sockets for syscall_stats.
-     * Linux sockaddr_un: family@0 (u16), path@2 (possibly abstract: path[0]==0).
-     * Guests often pass addrlen == sizeof(sockaddr_un) (110) so path_len == 108;
-     * accept path_len up to 108 (not strictly < 108). */
-    if (addrlen >= 4 && syscall_stats_enabled()) {
-        uint16_t family = 0;
-        memcpy(&family, linux_sa, sizeof(family));
-        if (family == LINUX_AF_UNIX) {
-            size_t path_off = 2;
-            size_t path_len = addrlen > path_off ? addrlen - path_off : 0;
-            if (path_len > 0 && path_len <= 108) {
-                char path[109];
-                memset(path, 0, sizeof(path));
-                size_t copy = path_len < sizeof(path) ? path_len : sizeof(path) - 1;
-                memcpy(path, linux_sa + path_off, copy);
-                path[copy] = '\0';
-                const char *p = path;
-                if (path[0] == '\0' && path_len > 1)
-                    p = path + 1; /* abstract namespace */
-                /* Match common X11 socket paths (filesystem + abstract).
-                 * The tagging call was missing entirely, so every x11_io
-                 * counter was permanently zero and the compiler flagged
-                 * `p` as set-but-unused. */
-                if (strncmp(p, "/tmp/.X11-unix/X", 16) == 0)
-                    syscall_stats_mark_x11_fd(fd);
-            }
-        }
-    }
+    configure_x11_stream(fd, host_fd, linux_sa, addrlen);
     return 0;
 }
 
