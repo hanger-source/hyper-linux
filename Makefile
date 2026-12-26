@@ -79,7 +79,7 @@ HL_SRCS := $(addprefix $(SRC_DIR)/,hl.c guest.c elf.c syscall.c \
            fork_ipc.c syscall_signal.c syscall_net.c stack.c \
            thread.c futex.c vdso.c crash_report.c rosetta.c \
            gdb_stub.c trace.c syscall_stats.c fd_object.c vfs.c device.c \
-           audio.c audio_oss.c audio_coreaudio.c app_open.c seqpacket.c netlink.c)
+           audio.c audio_oss.c audio_coreaudio.c video.c app_open.c seqpacket.c netlink.c)
 HL_HDRS := $(addprefix $(SRC_DIR)/,guest.h elf.h syscall.h \
            syscall_internal.h syscall_fs.h syscall_io.h \
            syscall_poll.h syscall_fd.h syscall_inotify.h \
@@ -89,7 +89,7 @@ HL_HDRS := $(addprefix $(SRC_DIR)/,guest.h elf.h syscall.h \
            thread.h futex.h vdso.h crash_report.h rosetta.h \
            gdb_stub.h trace.h syscall_stats.h fd_object.h vfs.h device.h \
            audio.h audio_oss.h linux_oss_abi.h app_open.h fd_digest.h \
-           aot_format.h seqpacket.h file_mmap.h netlink.h)
+           aot_format.h seqpacket.h file_mmap.h netlink.h video.h video_wire.h)
 
 # ── Default target ─────────────────────────────────────────────────
 .DEFAULT_GOAL := help

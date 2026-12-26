@@ -50,6 +50,7 @@ typedef struct guest guest_t;
 #define FD_SEQPACKET    15
 #define FD_NETLINK      16
 #define FD_STREAM_PAIR  17
+#define FD_VIDEO        18
 
 typedef int hl_fd_kind_t;
 

@@ -459,6 +459,13 @@ int resolve_dirfd(int dirfd) {
 
 /* ---------- Linux open flags translation ---------- */
 int translate_open_flags(int linux_flags) {
+    if (linux_flags & LINUX_O_PATH) {
+        int path_flags = O_EVTONLY;
+        if (linux_flags & LINUX_O_NOFOLLOW) path_flags |= O_SYMLINK;
+        if (linux_flags & LINUX_O_DIRECTORY) path_flags |= O_DIRECTORY;
+        if (linux_flags & LINUX_O_CLOEXEC) path_flags |= O_CLOEXEC;
+        return path_flags;
+    }
     int flags = 0;
     int accmode = linux_flags & 3;
     if (accmode == LINUX_O_RDONLY) flags |= O_RDONLY;

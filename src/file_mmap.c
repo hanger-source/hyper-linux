@@ -4,6 +4,7 @@
 #include "syscall_internal.h"
 #include "trace.h"
 #include "fd_object.h"
+#include "video.h"
 #include <Hypervisor/Hypervisor.h>
 #include <mach/vm_page_size.h>
 #include <sys/mman.h>
@@ -320,7 +321,13 @@ static int64_t mmap_locked(guest_t *g, uint64_t va, uint64_t length,
             return err;
         }
     }
-    int hfd = anonymous ? backing : fd_to_host(fd);
+    int video = !anonymous && fd >= 0 && fd < FD_TABLE_SIZE &&
+                fd_table[fd].type == FD_VIDEO;
+    if (video) {
+        backing = hl_video_map(fd, offset, length);
+        if (backing < 0) return backing;
+    }
+    int hfd = backing >= 0 ? backing : fd_to_host(fd);
     if (hfd < 0) return -LINUX_EBADF;
     struct stat st;
     int mode = fcntl(hfd, F_GETFL);
@@ -355,7 +362,7 @@ static int64_t mmap_locked(guest_t *g, uint64_t va, uint64_t length,
     int64_t err = linux_errno();
     if (backing >= 0) close(backing);
     if (copy < 0) return err;
-    if (!S_ISREG(st.st_mode)) { close(copy); return -LINUX_ENODEV; }
+    if (!video && !S_ISREG(st.st_mode)) { close(copy); return -LINUX_ENODEV; }
     r.writable = (mode & O_ACCMODE) == O_RDWR;
     if ((mode & O_ACCMODE) == O_WRONLY ||
         ((prot & LINUX_PROT_WRITE) && !r.writable)) {

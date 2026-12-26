@@ -513,6 +513,13 @@ static hl_vdir_t *vdir_create(const char *guest_abs, int flags) {
     } else if (!state.proc_kind) {
         state.n = hl_vfs_list_synthetic(guest_abs, state.names, HL_VFS_SYNTH_MAX);
         memset(state.types, DT_DIR, sizeof(state.types));
+        if (!strcmp(guest_abs, "/dev")) {
+            for (int i = 0; i < state.n; i++) {
+                char devpath[HL_VFS_NAME_MAX + 6];
+                snprintf(devpath, sizeof(devpath), "/dev/%s", state.names[i]);
+                if (hl_device_lookup(devpath)) state.types[i] = DT_CHR;
+            }
+        }
     }
     if (write(fd, &state, sizeof(state)) != sizeof(state)) {
         close(fd);
@@ -921,8 +928,9 @@ int64_t sys_statfs(guest_t *g, uint64_t path_gva, uint64_t buf_gva) {
 
     char hostbuf[LINUX_PATH_MAX];
     const char *fs_path = NULL;
+    const hl_mount_t *mount = NULL;
     int rr = resolve_path_for_op(LINUX_AT_FDCWD, path, 0, hostbuf,
-                                 sizeof(hostbuf), &fs_path, NULL);
+                                 sizeof(hostbuf), &fs_path, &mount);
     if (rr < 0) return rr;
     struct statfs mac_st;
     if (statfs(fs_path, &mac_st) < 0)
@@ -930,6 +938,8 @@ int64_t sys_statfs(guest_t *g, uint64_t path_gva, uint64_t buf_gva) {
 
     linux_statfs_t lin_st;
     translate_statfs(&mac_st, &lin_st);
+    if (mount && !strcmp(mount->guest_prefix, "/sys"))
+        lin_st.f_type = 0x62656572; /* SYSFS_MAGIC */
 
     if (guest_write(g, buf_gva, &lin_st, sizeof(lin_st)) < 0)
         return -LINUX_EFAULT;
@@ -947,6 +957,20 @@ int64_t sys_fstatfs(guest_t *g, int fd, uint64_t buf_gva) {
 
     linux_statfs_t lin_st;
     translate_statfs(&mac_st, &lin_st);
+    /* libudev checks the filesystem of the device directory before
+     * accepting the uevent. Only an explicit sysfs mount qualifies. */
+    const hl_vfs_t *v = hl_vfs_get();
+    for (int i = 0; i < v->nmounts; i++) {
+        const hl_mount_t *m = &v->mounts[i];
+        if (!strcmp(m->guest_prefix, "/sys") && m->host_path[0]) {
+            char host[LINUX_PATH_MAX];
+            size_t n = strlen(m->host_path);
+            if (fcntl(host_fd, F_GETPATH, host) >= 0 &&
+                !strncmp(host, m->host_path, n) && (!host[n] || host[n] == '/'))
+                lin_st.f_type = 0x62656572;
+            break;
+        }
+    }
 
     if (guest_write(g, buf_gva, &lin_st, sizeof(lin_st)) < 0)
         return -LINUX_EFAULT;
@@ -1720,6 +1744,25 @@ int64_t sys_readlinkat(guest_t *g, int dirfd, uint64_t path_gva,
     char path[LINUX_PATH_MAX];
     if (guest_read_str(g, path_gva, path, sizeof(path)) < 0)
         return -LINUX_EFAULT;
+
+    /* Linux can read a symlink through its O_PATH|O_NOFOLLOW descriptor.
+     * Darwin has O_SYMLINK but requires a name for readlink. Check that
+     * the name still identifies the opened symlink before returning it. */
+    if (!*path && dirfd != LINUX_AT_FDCWD) {
+        int fd = fd_to_host(dirfd);
+        if (fd < 0) return -LINUX_EBADF;
+        if (!(fd_table[dirfd].linux_flags & LINUX_O_PATH)) return -LINUX_ENOENT;
+        char target[LINUX_PATH_MAX];
+        struct stat opened, current;
+        if (fstat(fd, &opened) || fcntl(fd, F_GETPATH, path) < 0) return linux_errno();
+        if (!S_ISLNK(opened.st_mode)) return -LINUX_ENOENT;
+        ssize_t n = readlink(path, target, sizeof(target));
+        if (n < 0 || lstat(path, &current)) return linux_errno();
+        if (opened.st_ino != current.st_ino || opened.st_dev != current.st_dev)
+            return -LINUX_ENOENT;
+        size_t copy = (uint64_t)n < bufsiz ? (size_t)n : (size_t)bufsiz;
+        return guest_write(g, buf_gva, target, copy) < 0 ? -LINUX_EFAULT : (int64_t)copy;
+    }
 
     /* Intercept /proc paths (e.g. /proc/self/exe, /proc/self/fd/N) */
     char link[LINUX_PATH_MAX];

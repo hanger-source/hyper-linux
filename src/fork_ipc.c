@@ -9,6 +9,7 @@
  * the full VM state (registers, memory, FDs) over a socketpair.
  */
 #include "fork_ipc.h"
+#include "video.h"
 #include "device.h"   /* hl_device_node_index/by_index */
 #include "syscall_proc.h"
 #include "syscall_internal.h" /* fd_table, FD_TABLE_SIZE */
@@ -663,6 +664,13 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
                                 fd_entries[i].type == FD_VIRTUAL_DIR
                                 ? -1 : host_fds[i]);
                     fd_table[gfd].linux_flags = fd_entries[i].linux_flags;
+                    if (fd_entries[i].type == FD_VIDEO &&
+                        hl_video_import(gfd, host_fds[i], fd_entries[i].linux_flags) < 0) {
+                        free(host_fds);
+                        free(fd_entries);
+                        guest_destroy(&g);
+                        return 1;
+                    }
                     if (fd_entries[i].type == FD_VIRTUAL_DIR) {
                         fd_table[gfd].dir = hl_vdir_import(host_fds[i]);
                         if (!fd_table[gfd].dir) {
@@ -823,6 +831,7 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
             return 1;
         }
         hl_vfs_fork_import(&vfs_snap);
+        hl_video_register();
     }
 
     /* SysV SHM segments: re-attach the same shmids and restore the Stage-2

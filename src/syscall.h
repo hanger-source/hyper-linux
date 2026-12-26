@@ -337,6 +337,7 @@ typedef struct {
 #define LINUX_O_DIRECT     0x10000  /* 0200000 octal */
 #define LINUX_O_LARGEFILE  0x20000  /* 0400000 octal — ignored on LP64 */
 #define LINUX_O_CLOEXEC    0x80000  /* 02000000 octal */
+#define LINUX_O_PATH       0x200000
 
 /* ---------- Linux AT_* constants ---------- */
 #define LINUX_AT_FDCWD             (-100)
@@ -601,6 +602,7 @@ typedef struct {
 #define FD_SEQPACKET   15
 #define FD_NETLINK     16
 #define FD_STREAM_PAIR 17  /* AF_UNIX stream pair with two hl endpoints */
+#define FD_VIDEO       18  /* V4L2 streaming capture */
 
 /* Forward decls for open-file core (see fd_object.h). */
 struct hl_open_file;

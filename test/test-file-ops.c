@@ -5,6 +5,9 @@
  *
  * Tests: chmod, symlink, hardlink, utimensat, fchown, mknodat
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "test-harness.h"
 #include <stdlib.h>
 #include <string.h>
@@ -82,7 +85,19 @@ int main(void) {
         } else FAIL("not a symlink");
     } else FAIL("symlink failed");
 
-    /* Test hardlink */
+    TEST("readlinkat on an O_PATH symlink");
+    int linkfd = open(symlink_path, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+    char linkbuf[256];
+    struct stat linkst;
+    if (linkfd < 0) FAIL("open symlink descriptor");
+    else {
+        ssize_t n = readlinkat(linkfd, "", linkbuf, sizeof(linkbuf));
+        if (fstat(linkfd, &linkst) == 0 && S_ISLNK(linkst.st_mode) &&
+            n == (ssize_t)strlen(testfile) && !memcmp(linkbuf, testfile, n)) PASS();
+        else FAIL("descriptor must name the symlink itself");
+        close(linkfd);
+    }
+
     TEST("hardlink (link)");
     if (link(testfile, hardlink_path) == 0) {
         struct stat st1, st2;

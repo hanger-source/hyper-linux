@@ -82,6 +82,8 @@ const void *hl_device_node_by_index(int idx) {
 
 int hl_device_fd_stat(int guest_fd, uint32_t *mode_out, uint64_t *rdev_out) {
     if (guest_fd < 0 || guest_fd >= FD_TABLE_SIZE) return -1;
+    if (fd_table[guest_fd].type == FD_VIDEO)
+        return hl_device_stat("/dev/video0", mode_out, rdev_out);
     if (fd_table[guest_fd].type != FD_DEVICE) return -1;
     const hl_device_node_t *n = fd_table[guest_fd].dir;
     if (!n) return -1;
