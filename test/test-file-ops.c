@@ -30,7 +30,20 @@ int main(void) {
     int fd = open(testfile, O_CREAT | O_WRONLY | O_TRUNC, 0644);
     if (fd < 0) { printf("FATAL: cannot create %s\n", testfile); return 1; }
     write(fd, "hello\n", 6);
+    TEST("fchown accepts the guest's own uid and gid");
+    struct stat own;
+    if (fchown(fd, getuid(), getgid()) == 0 &&
+        fstat(fd, &own) == 0 && own.st_uid == getuid() && own.st_gid == getgid())
+        PASS();
+    else FAIL("fchown/stat identity did not round-trip");
     close(fd);
+
+    TEST("fchownat preserves an omitted owner or group");
+    if (fchownat(AT_FDCWD, testfile, (uid_t)-1, getgid(), 0) == 0 &&
+        fchownat(AT_FDCWD, testfile, getuid(), (gid_t)-1, 0) == 0 &&
+        stat(testfile, &own) == 0 && own.st_uid == getuid() && own.st_gid == getgid())
+        PASS();
+    else FAIL("fchownat/stat identity did not round-trip");
 
     /* Test fchmod */
     TEST("fchmod");

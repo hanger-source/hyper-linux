@@ -2207,6 +2207,17 @@ int64_t sys_fchmodat(guest_t *g, int dirfd, uint64_t path_gva,
     return 0;
 }
 
+/* Inverse of host_{u,g}id_to_linux for ownership changes.  The overflow
+ * identity is not a real account.  Preserve (uid_t)-1 / (gid_t)-1. */
+static int map_chown_ids(uint32_t *uid, uint32_t *gid) {
+    if ((*uid != 1000 && *uid != UINT32_MAX) ||
+        (*gid != 1000 && *gid != UINT32_MAX))
+        return -LINUX_EPERM;
+    if (*uid != UINT32_MAX) *uid = getuid();
+    if (*gid != UINT32_MAX) *gid = getgid();
+    return 0;
+}
+
 int64_t sys_fchownat(guest_t *g, int dirfd, uint64_t path_gva,
                      uint32_t owner, uint32_t group, int flags) {
     char path[LINUX_PATH_MAX];
@@ -2226,6 +2237,7 @@ int64_t sys_fchownat(guest_t *g, int dirfd, uint64_t path_gva,
         if (host_dirfd == -1) return -LINUX_EBADF;
     }
 
+    if (map_chown_ids(&owner, &group) < 0) return -LINUX_EPERM;
     int mac_flags = translate_at_flags(flags);
     {
         char rel[LINUX_PATH_MAX];
@@ -2247,6 +2259,7 @@ int64_t sys_fchown(int fd, uint32_t owner, uint32_t group) {
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
     if (metadata_read_only(host_fd)) return -LINUX_EROFS;
+    if (map_chown_ids(&owner, &group) < 0) return -LINUX_EPERM;
     if (fchown(host_fd, owner, group) < 0)
         return linux_errno();
     return 0;
